@@ -443,8 +443,60 @@ language, against the real repository and a real file edit.
 
 ## Phase 12 — Advanced autonomy
 
-- [ ] Scheduler, long-running tasks, workflows.
-- [ ] Local models via Ollama/llama.cpp; offline mode.
+**Status: the scheduler is done and confirmed live** — a natural-language
+instruction created a real schedule, the engine fired it unattended at the
+target minute with no further input, and the fired task ran the full
+plan/execute/verify pipeline and reported correctly. Local models/offline
+mode is a separate, much larger undertaking (a new inference runtime) and is
+explicitly what spec §99 says not to start with — deferred, not attempted.
+
+- [x] ~~Scheduler (`scheduler.create`/`list`/`delete`, spec §57).~~ A schedule
+      is a small structured recurrence (`daily` / `weekly` / `once` — never a
+      cron string, which is an unnecessary place for an LLM or a person to be
+      wrong) attached to a plain-language `instruction`. There is no separate
+      "workflow" format: a scheduled job is planned fresh each time it runs,
+      through the exact same loop a typed instruction goes through — "every
+      morning, prepare my development environment" (spec §56) *is* an
+      instruction with a schedule on it, nothing more.
+      Persisted to `schedules.json` (`SchedulerStore`), atomic writes and
+      resilient loading mirroring `ConfigStore` exactly — a missing or
+      corrupt file degrades rather than refusing to start. The engine
+      (`Scheduler`) is in-process, not Windows Task Scheduler: the agent is
+      already a long-lived event-loop process (system tray, spec §35), and a
+      due job is just `agent.submit(instruction, 'schedule')` — reusing the
+      whole plan/permission/verify pipeline rather than standing up a second
+      one. One task at a time, same as everywhere else: a job due while the
+      agent is already busy is skipped for that occurrence (not queued) and
+      retried next tick.
+      Confirmed live end to end: "Create a daily schedule called 'Live
+      scheduler test' that runs at 07:27 and reports what operating system
+      this computer is running" correctly split the name/instruction/time,
+      created the schedule, and — with **no further input** — the job fired
+      automatically at 07:27, ran `system.getInfo`, verified, and completed:
+      "This computer is running Windows 11 Home."
+- [x] ~~Unattended confirmation handling.~~ Spec §94 says the system must
+      pause and wait for a human — but nobody is there to answer on a
+      schedule. Found and fixed as part of this work: `Agent.confirmationGate`
+      now checks `Task.source === 'schedule'` and rejects immediately with an
+      honest reason ("this needed your confirmation, but the task ran
+      unattended on a schedule") rather than either hanging forever or
+      resolving to the generic "You declined this action.", which would
+      misdescribe a run nobody saw. The safety property is unchanged: nothing
+      that needed a human runs without one.
+- [ ] Long-running tasks beyond the existing `taskTimeoutMs` /
+      `maxStepsPerTask` / `maxContinuationRounds` bounds. Not a separate
+      mechanism — a scheduled workflow that needs longer just needs those
+      config values raised; no new infrastructure was built for this.
+- [ ] `scheduler.create`'s `schedule` is a Zod discriminated union
+      (`daily`/`weekly`/`once`). It projects fine to Gemini in practice
+      (confirmed live), but discriminated unions are exactly the kind of
+      construct `ai/json-schema.ts`'s allow-list can degrade rather than
+      reject — worth an explicit unit test in that file's suite, not just the
+      live confirmation here.
+- [ ] Local models via Ollama/llama.cpp; offline mode. Deliberately not
+      started — spec §99 lists "full offline LLM" under "what not to build
+      first", and that reasoning has not expired just because more of the
+      rest of the system now exists.
 
 ---
 

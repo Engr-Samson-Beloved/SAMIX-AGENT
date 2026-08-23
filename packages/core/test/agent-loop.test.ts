@@ -692,6 +692,24 @@ describe('permissions and confirmation', () => {
     excludes(types(events), 'confirmation.required', 'event stream');
     excludes(types(events), 'tool.started', 'event stream');
   });
+
+  it('declines rather than hangs when a confirmation is needed on an unattended (scheduled) run', async () => {
+    // Spec §94 says the system must pause and wait for a human — but a job
+    // that fired on a schedule has nobody there to answer. This is Phase
+    // 12's safety net: never hang forever, and never claim "you declined"
+    // about a run nobody saw.
+    const rt = buildExternal();
+    const { events, done } = watch(rt);
+    rt.agent.start();
+    const { taskId } = rt.agent.submit('send it', 'schedule');
+
+    const outcome = await done;
+    assert.equal(outcome.type, 'task.cancelled');
+    assert.match((outcome as { reason: string }).reason, /nobody was there to approve/i);
+    assert.doesNotMatch((outcome as { reason: string }).reason, /^You declined/);
+    excludes(types(events), 'tool.started', 'event stream');
+    assert.equal(rt.tasks.find(taskId)?.status, 'cancelled');
+  });
 });
 
 describe('cancellation and emergency stop', () => {

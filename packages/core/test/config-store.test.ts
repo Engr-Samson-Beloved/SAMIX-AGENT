@@ -144,4 +144,11 @@ describe('mergeConfig', () => {
     mergeConfig(base, { automation: { mode: 'safe' } });
     assert.deepStrictEqual(base, before);
   });
+
+  it('applies a patch to the developer section', () => {
+    // A patch that validates but has no line in mergeConfig silently does
+    // nothing — this section was missing one until now.
+    const merged = mergeConfig(base, { developer: { terminal: { timeoutMs: 12_345 } } });
+    assert.equal(merged.developer.terminal.timeoutMs, 12_345);
+  });
 });

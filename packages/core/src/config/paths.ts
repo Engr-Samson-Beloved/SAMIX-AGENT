@@ -26,6 +26,8 @@ export interface AppPaths {
   readonly auditFile: string;
   /** SQLite database (Phase 9). Declared now so nothing invents its own path. */
   readonly databaseFile: string;
+  /** Scheduled jobs (Phase 12) — a small JSON store, not part of `databaseFile`. */
+  readonly schedulesFile: string;
   /** Crash-recovery marker for in-flight tasks (spec §67). */
   readonly runtimeStateFile: string;
   /** Scratch space for screenshots and temp artefacts. */
@@ -53,6 +55,7 @@ export function createAppPaths(root: string = resolveRoot()): AppPaths {
     logFile: path.join(logDir, 'samix.log'),
     auditFile: path.join(logDir, 'audit.log'),
     databaseFile: path.join(root, 'samix.sqlite'),
+    schedulesFile: path.join(root, 'schedules.json'),
     runtimeStateFile: path.join(root, 'runtime-state.json'),
     cacheDir: path.join(root, 'cache'),
   };

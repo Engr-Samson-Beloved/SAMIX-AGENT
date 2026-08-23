@@ -4,16 +4,18 @@ A local-first autonomous computer agent for Windows. You speak or type an
 instruction; the agent plans it, executes real operations through explicit
 tools, **verifies that they actually happened**, and reports what it did.
 
-> **Status: Phases 1, 3, 4, 5, 6 and 10 complete; Phase 7 mostly.** The
-> runtime, safety model and verification pipeline are built and tested
-> (Phase 1); the agent plans with Google Gemini through a real observe-then-act
-> loop, not a single blind turn (Phase 3); and it acts on the machine through
-> 43 tools — files, applications, processes, a real browser it can *read* as
-> well as drive, the windows on your desktop and the controls inside them, and
-> — DEVELOPER mode only — its own project's toolchain, git, and reading,
-> searching and editing source code (Phases 4–7, 10). Still missing: voice
-> (Phase 2), typing into web forms (Phase 6), a screenshot/vision fallback
-> (Phase 7), messaging (Phase 8) and memory that survives a restart (Phase 9).
+> **Status: Phases 1, 3, 4, 5, 6, 10 and 12 (scheduling) complete; Phase 7
+> mostly.** The runtime, safety model and verification pipeline are built and
+> tested (Phase 1); the agent plans with Google Gemini through a real
+> observe-then-act loop, not a single blind turn (Phase 3); and it acts on the
+> machine through 46 tools — files, applications, processes, a real browser it
+> can *read* as well as drive, the windows on your desktop and the controls
+> inside them, its own project's toolchain, git and source code (DEVELOPER
+> mode), and now recurring or one-off **schedules that run an instruction
+> unattended** (Phases 4–7, 10, 12). Still missing: voice (Phase 2), typing
+> into web forms (Phase 6), a screenshot/vision fallback (Phase 7), messaging
+> (Phase 8), memory that survives a restart (Phase 9), and local/offline
+> models (the rest of Phase 12).
 > Start here: **[docs/USING-SAMIX.md](docs/USING-SAMIX.md)**.
 
 ---
@@ -244,7 +246,8 @@ Tests use Node's built-in runner (`node --test`) against the compiled output in
 Phase 1 ✅ Foundation · Phase 2 Voice · Phase 3 ✅ LLM · Phase 4 ✅ Filesystem ·
 Phase 5 ✅ Applications · Phase 6 ✅ Browser · Phase 7 ✅ UI automation (screen
 capture/vision fallback pending) · Phase 8 WhatsApp · Phase 9 Memory ·
-Phase 10 ✅ Developer tools · Phase 11 Vision · Phase 12 Advanced autonomy
+Phase 10 ✅ Developer tools · Phase 11 Vision ·
+Phase 12 ✅ Scheduling (local models/offline pending)
 
 Full detail in [`TODO.md`](TODO.md).
 

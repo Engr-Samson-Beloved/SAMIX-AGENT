@@ -594,6 +594,27 @@ export class Agent {
     if (this.pendingConfirmation) {
       return Promise.reject(new Error('A confirmation is already pending.'));
     }
+
+    // Spec §94 says the system must pause and wait — but an unattended
+    // scheduled run has nobody to wait for. Rejecting rather than resolving
+    // `false` produces a task summary that says *why* nothing ran ("nobody
+    // was there to approve it") instead of the generic "You declined this
+    // action.", which would be actively misleading about a run nobody saw.
+    // The safety property is what matters and does not change: nothing that
+    // needed a human runs without one, on a schedule or otherwise.
+    if (this.deps.tasks.activeTask?.source === 'schedule') {
+      this.log.warn('declined a confirmation on an unattended run — nobody was there to answer', {
+        tool: request.tool,
+        effect: request.effect,
+      });
+      return Promise.reject(
+        new Error(
+          `This needed your confirmation ("${request.effect}"), but the task ran unattended on a ` +
+            `schedule, so nobody was there to approve it.`,
+        ),
+      );
+    }
+
     this.machine.transition('awaiting_confirmation');
     this.deps.tasks.setStatus('awaiting_confirmation');
     publish(this.deps.bus, { type: 'confirmation.required', request });

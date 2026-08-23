@@ -21,6 +21,8 @@ import { PermissionEngine } from './security/permissions.js';
 import { PathPolicy } from './security/path-policy.js';
 import { DevEnvSecretStore, type SecretStore } from './security/secrets.js';
 import { createToolRegistry } from './tools/index.js';
+import { Scheduler } from './scheduler/scheduler.js';
+import { SchedulerStore } from './scheduler/store.js';
 import { DesktopSidecar } from './tools/desktop/sidecar.js';
 import { createResilientWindowAutomation } from './tools/desktop/window-automation.js';
 import { windowsAutomation } from './tools/windows/tools.js';
@@ -113,6 +115,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const permissions = new PermissionEngine();
   const pathPolicy = new PathPolicy(initial.security);
   const commandPolicy = new CommandPolicy(initial.developer.terminal);
+  const schedulerStore = new SchedulerStore(paths.schedulesFile, rootLog.child('scheduler-store'));
   const secrets = new DevEnvSecretStore();
 
   // --- tools ---------------------------------------------------------------
@@ -156,6 +159,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     windows,
     desktop,
     commandPolicy,
+    schedulerStore,
     cacheDir: paths.cacheDir,
     referents: () => {
       const { app } = context.referents;
@@ -253,6 +257,18 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   });
   agentRef.current = agent;
 
+  // --- scheduler (Phase 12) -------------------------------------------------
+  // Constructed after the agent, since it drives it: a due job is submitted
+  // through `agent.submit()` exactly like a typed instruction, reusing the
+  // whole plan/permission/verify pipeline rather than a second one.
+  const scheduler = new Scheduler({
+    store: schedulerStore,
+    agent: { submit: (instruction, source) => agent.submit(instruction, source) },
+    bus,
+    logger: rootLog,
+  });
+  scheduler.start();
+
   // --- react to configuration changes at runtime ---------------------------
   config.onChange((next) => {
     logger.setLevel(next.logging.level as LogLevel);
@@ -303,6 +319,11 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     status: 'ready',
     detail: `terminal.execute + git.* — DEVELOPER mode only; allowed commands: ${initial.developer.terminal.allowedCommands.join(', ') || 'none'}`,
   });
+  agent.setSubsystem({
+    name: 'scheduler',
+    status: 'ready',
+    detail: `${schedulerStore.list().length} schedule(s); a step needing confirmation is declined, not paused, when it runs unattended`,
+  });
   // Reported honestly as "not yet known": the sidecar is not started until a
   // window tool is used, so claiming either path here would be a guess. The
   // `onPathChange` hook above corrects this the moment a real call is served.
@@ -339,6 +360,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     if (shuttingDown) return;
     shuttingDown = true;
     log.info('core shutting down');
+    scheduler.stop();
     agent.cancel('shutdown');
     // Release the CDP connection, never the browser itself: the user's windows
     // and tabs are theirs, and an agent that closes them on exit has overstepped.

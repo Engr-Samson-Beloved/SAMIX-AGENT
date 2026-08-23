@@ -6,10 +6,47 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Phases 3 through 7 and 10: the agent plans with Google Gemini, acts on the
-machine, can now **read the web and the desktop back**, and — new — run its
-own project's toolchain, detect and open a project, and search and edit
-source code. 2 tools became 43. Phase 10 is now complete against spec §23.
+Phases 3 through 7, 10 and 12: the agent plans with Google Gemini, acts on
+the machine, can now **read the web and the desktop back**, run its own
+project's toolchain, detect and open a project, search and edit source
+code — and, new, **run unattended on a schedule**. 2 tools became 46.
+
+### Added — Phase 12: scheduling (`scheduler.create`/`list`/`delete`)
+
+- **A schedule is a small structured recurrence, not a cron string** —
+  `daily`, `weekly` (with days of week) or `once`, attached to a plain
+  natural-language instruction. There is no separate "workflow" format: a
+  scheduled job is planned fresh every time it runs, through the exact same
+  loop a typed instruction goes through.
+- **In-process engine (`Scheduler`)**, not Windows Task Scheduler: a due job
+  is just `agent.submit(instruction, 'schedule')`, reusing the whole
+  plan/permission/verify pipeline rather than standing up a second one. One
+  task at a time — a job due while the agent is busy is skipped for that
+  occurrence and retried next tick, never queued.
+- **Persisted** to `schedules.json` (`SchedulerStore`) with the same
+  resilience posture as `ConfigStore`: atomic writes, a corrupt file
+  quarantined and set aside rather than refusing to start, individually
+  invalid entries dropped rather than the whole file discarded.
+- **Unattended confirmation handling**, found and fixed while building this:
+  spec §94 says the system must pause and wait for a human, but nobody is
+  there to answer on a schedule. `Agent.confirmationGate` now recognises
+  `Task.source === 'schedule'` and declines immediately with an honest reason
+  — "this needed your confirmation, but the task ran unattended on a
+  schedule" — instead of hanging forever, or resolving to the generic "You
+  declined this action.", which would misdescribe a run nobody saw. The
+  safety property does not change: nothing that needed a human runs without
+  one.
+- Confirmed live, unattended, start to finish: "Create a daily schedule
+  called 'Live scheduler test' that runs at 07:27 and reports what operating
+  system this computer is running" correctly split into a name, a plain
+  instruction and a schedule; the job then fired automatically at 07:27 with
+  **no further input**, ran `system.getInfo`, verified, and completed: "This
+  computer is running Windows 11 Home."
+- Also fixed in passing: `mergeConfig` was missing a case for the `developer`
+  section added in the terminal-tools work — a `config.update({ developer:
+  … })` patch validated successfully and then silently did nothing. Found
+  while touching the config store for this phase, not introduced by it before
+  today; now covered by a regression test.
 
 ### Added — Phase 10: project and code tools
 

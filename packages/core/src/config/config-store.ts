@@ -235,6 +235,7 @@ export function mergeConfig(base: AppConfig, patch: AppConfigPatch): AppConfig {
   out.voice = applyDefined(out.voice, patch.voice);
   out.tts = applyDefined(out.tts, patch.tts);
   out.automation = applyDefined(out.automation, patch.automation);
+  out.developer = applyDefined(out.developer, patch.developer);
   out.security = applyDefined(out.security, patch.security);
   out.logging = applyDefined(out.logging, patch.logging);
   out.ui = applyDefined(out.ui, patch.ui);

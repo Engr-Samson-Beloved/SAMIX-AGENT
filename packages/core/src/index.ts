@@ -227,6 +227,18 @@ export type { ProjectInfo, ProjectKind, ProjectOpenResult } from './tools/projec
 export { createCodeEditTool, createCodeReadTool, createCodeSearchTool } from './tools/code/tools.js';
 export type { CodeMatch } from './tools/code/tools.js';
 
+// Phase 12 — scheduling
+export { computeNextRun, describeSchedule } from './scheduler/schedule.js';
+export { SchedulerStore } from './scheduler/store.js';
+export type { CreateJobInput, UpdateJobInput } from './scheduler/store.js';
+export { Scheduler } from './scheduler/scheduler.js';
+export type { SchedulerDeps } from './scheduler/scheduler.js';
+export {
+  createSchedulerCreateTool,
+  createSchedulerDeleteTool,
+  createSchedulerListTool,
+} from './tools/scheduler/tools.js';
+
 export { RpcRouter } from './rpc/router.js';
 export type { RouterResult } from './rpc/router.js';
 export { StdioTransport } from './transport/stdio.js';

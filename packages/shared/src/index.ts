@@ -15,4 +15,5 @@ export * from './types/agent.js';
 export * from './types/config.js';
 export * from './types/log.js';
 export * from './types/mode.js';
+export * from './types/scheduler.js';
 export * from './types/tool.js';

@@ -40,6 +40,7 @@ import {
   createSearchTool,
 } from './filesystem/tools.js';
 import type { CommandPolicy } from '../security/command-policy.js';
+import type { SchedulerStore } from '../scheduler/store.js';
 import { DesktopContext } from './desktop/context.js';
 import {
   createDesktopClickTool,
@@ -54,6 +55,11 @@ import type { DesktopSidecar } from './desktop/sidecar.js';
 import { createCodeEditTool, createCodeReadTool, createCodeSearchTool } from './code/tools.js';
 import { createGitBranchTool, createGitDiffTool, createGitLogTool, createGitStatusTool } from './git/tools.js';
 import { createProjectDetectTool, createProjectOpenTool } from './project/tools.js';
+import {
+  createSchedulerCreateTool,
+  createSchedulerDeleteTool,
+  createSchedulerListTool,
+} from './scheduler/tools.js';
 import { createTerminalExecuteTool } from './terminal/tools.js';
 import { systemGetInfoTool } from './system/get-info.js';
 import { createAgentGetStatusTool, type StatusProvider } from './system/get-status.js';
@@ -112,6 +118,11 @@ export { createProjectDetectTool, createProjectOpenTool } from './project/tools.
 export type { ProjectInfo, ProjectKind, ProjectOpenResult } from './project/tools.js';
 export { createCodeEditTool, createCodeReadTool, createCodeSearchTool } from './code/tools.js';
 export type { CodeMatch } from './code/tools.js';
+export {
+  createSchedulerCreateTool,
+  createSchedulerDeleteTool,
+  createSchedulerListTool,
+} from './scheduler/tools.js';
 
 export interface ToolRegistryDeps {
   readonly statusProvider: StatusProvider;
@@ -148,6 +159,8 @@ export interface ToolRegistryDeps {
    * to DEVELOPER mode via `availableInModes`.
    */
   readonly commandPolicy: CommandPolicy;
+  /** Governs `scheduler.*` (Phase 12). Always constructed, like `commandPolicy`. */
+  readonly schedulerStore: SchedulerStore;
 }
 
 export interface ToolSet {
@@ -248,6 +261,11 @@ export function createToolRegistry(deps: ToolRegistryDeps): ToolSet {
     erase(createCodeSearchTool(policy) as unknown as AgentTool<never, never>),
     erase(createCodeReadTool(policy) as unknown as AgentTool<never, never>),
     erase(createCodeEditTool(policy) as unknown as AgentTool<never, never>),
+
+    // --- Phase 12: scheduling, all modes except SAFE (base policy handles that) --
+    erase(createSchedulerCreateTool(deps.schedulerStore) as unknown as AgentTool<never, never>),
+    erase(createSchedulerListTool(deps.schedulerStore) as unknown as AgentTool<never, never>),
+    erase(createSchedulerDeleteTool(deps.schedulerStore) as unknown as AgentTool<never, never>),
   ]);
 
   // --- Phase 7: the controls inside those windows --------------------------
