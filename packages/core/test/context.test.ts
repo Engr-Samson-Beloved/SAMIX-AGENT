@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { TaskStep } from '@samix/shared';
-import { AgentContext, classifyResponse, PROPOSAL_TTL_MS } from '../dist/index.js';
+import {
+  AgentContext,
+  classifyResponse,
+  describeReferents,
+  PROPOSAL_TTL_MS,
+} from '../dist/index.js';
 
 /**
  * Conversational context and the yes/no test (spec §80).
@@ -120,6 +125,17 @@ describe('pending proposals', () => {
     now += 2;
     assert.equal(context.pendingProposal, undefined, 'a stale offer must not be answerable');
   });
+
+  test('clearing session context forgets referents and pending offers', () => {
+    const context = new AgentContext();
+    context.propose(offer);
+    context.note({ app: 'Calculator', window: { handle: 42, title: 'Calculator' } });
+
+    context.clear();
+
+    assert.equal(context.pendingProposal, undefined);
+    assert.deepEqual(context.referents, {});
+  });
 });
 
 describe('learning what "it" points at', () => {
@@ -180,6 +196,189 @@ describe('learning what "it" points at', () => {
     const context = new AgentContext();
     context.observe(step({ tool: 'app.list', input: {}, result: { success: true, data: {} } }));
 
+    assert.equal(context.referents.app, undefined);
+  });
+
+  test('a verified focus remembers the actual window handle and title', () => {
+    const context = new AgentContext();
+    context.observe(
+      step({
+        tool: 'window.focus',
+        input: { app: 'Calculator' },
+        result: {
+          success: true,
+          data: { handle: 42, title: 'Calculator', processName: 'Calculator', focused: true },
+        },
+        verification: { status: 'verified', detail: 'Calculator is active.' },
+      }),
+    );
+
+    assert.deepEqual(context.referents, {
+      app: 'Calculator',
+      window: { handle: 42, title: 'Calculator' },
+    });
+  });
+
+  test('a new app launch discards a window handle from the previous foreground app', () => {
+    const context = new AgentContext();
+    context.observe(
+      step({
+        tool: 'window.focus',
+        input: { app: 'Calculator' },
+        result: {
+          success: true,
+          data: { handle: 42, title: 'Calculator', processName: 'Calculator', focused: true },
+        },
+        verification: { status: 'verified', detail: 'Calculator is active.' },
+      }),
+    );
+    context.observe(
+      step({ tool: 'app.launch', input: { name: 'Notes' }, result: { success: true, data: {} } }),
+    );
+
+    assert.deepEqual(context.referents, { app: 'Notes' });
+  });
+
+  test('a verified close forgets that window handle', () => {
+    const context = new AgentContext();
+    context.observe(
+      step({
+        tool: 'window.focus',
+        input: { app: 'Calculator' },
+        result: {
+          success: true,
+          data: { handle: 42, title: 'Calculator', processName: 'Calculator', focused: true },
+        },
+        verification: { status: 'verified', detail: 'Calculator is active.' },
+      }),
+    );
+    context.observe(
+      step({
+        tool: 'window.close',
+        input: { handle: 42 },
+        result: {
+          success: true,
+          data: { handle: 42, title: 'Calculator', processName: 'Calculator' },
+        },
+        verification: { status: 'verified', detail: 'The Calculator window is closed.' },
+      }),
+    );
+
+    assert.deepEqual(context.referents, { app: 'Calculator' });
+  });
+
+  test('a missing remembered window clears only that handle after a fresh snapshot fails', () => {
+    const context = new AgentContext();
+    context.observe(
+      step({
+        tool: 'window.focus',
+        input: { app: 'Calculator' },
+        result: {
+          success: true,
+          data: { handle: 42, title: 'Calculator', processName: 'Calculator', focused: true },
+        },
+        verification: { status: 'verified', detail: 'Calculator is active.' },
+      }),
+    );
+
+    context.observe(
+      step({
+        tool: 'desktop.snapshot',
+        input: { handle: 42 },
+        status: 'failed',
+        result: {
+          success: false,
+          error: {
+            code: 'WINDOW_NOT_FOUND',
+            message: 'No such accessible window: 42.',
+            recoverable: true,
+          },
+        },
+      }),
+    );
+
+    assert.deepEqual(context.referents, { app: 'Calculator' });
+  });
+
+  test('a missing different window does not clear the remembered target', () => {
+    const context = new AgentContext();
+    context.observe(
+      step({
+        tool: 'window.focus',
+        input: { app: 'Calculator' },
+        result: {
+          success: true,
+          data: { handle: 42, title: 'Calculator', processName: 'Calculator', focused: true },
+        },
+        verification: { status: 'verified', detail: 'Calculator is active.' },
+      }),
+    );
+
+    context.observe(
+      step({
+        tool: 'desktop.snapshot',
+        input: { handle: 99 },
+        status: 'failed',
+        result: {
+          success: false,
+          error: {
+            code: 'WINDOW_NOT_FOUND',
+            message: 'No such accessible window: 99.',
+            recoverable: true,
+          },
+        },
+      }),
+    );
+
+    assert.deepEqual(context.referents, {
+      app: 'Calculator',
+      window: { handle: 42, title: 'Calculator' },
+    });
+  });
+
+  test('a successful active-window read is stored as the observed window', () => {
+    const context = new AgentContext();
+    context.observe(
+      step({
+        tool: 'screen.getActiveWindow',
+        input: {},
+        result: {
+          success: true,
+          data: { handle: 17, title: 'Inbox', app: 'Mail', processName: 'Mail' },
+        },
+        verification: {
+          status: 'not-applicable',
+          detail: 'The returned window is the observation.',
+        },
+      }),
+    );
+
+    assert.deepEqual(context.referents, { app: 'Mail', window: { handle: 17, title: 'Inbox' } });
+  });
+
+  test('planner context includes the remembered handle for an exact fresh snapshot', () => {
+    assert.equal(
+      describeReferents({ app: 'Calculator', window: { handle: 42, title: 'Calculator' } }),
+      '  last application acted on: Calculator\n  last window: "Calculator" (handle 42)',
+    );
+  });
+
+  test('an unverified focus does not become the active-window referent', () => {
+    const context = new AgentContext();
+    context.observe(
+      step({
+        status: 'succeeded_unverified',
+        tool: 'window.focus',
+        input: { app: 'Calculator' },
+        result: {
+          success: true,
+          data: { handle: 42, title: 'Calculator', processName: 'Calculator', focused: false },
+        },
+        verification: { status: 'unverified', detail: 'The foreground window did not change.' },
+      }),
+    );
+
+    assert.equal(context.referents.window, undefined);
     assert.equal(context.referents.app, undefined);
   });
 });

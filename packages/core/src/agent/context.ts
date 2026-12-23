@@ -90,6 +90,12 @@ export class AgentContext {
     this.proposal = undefined;
   }
 
+  /** Forget the current session's app, window, page, path and pending offer. */
+  clear(): void {
+    this.proposal = undefined;
+    this.mutableReferents = {};
+  }
+
   /**
    * Read the offer and consume it in one operation.
    *
@@ -116,9 +122,18 @@ export class AgentContext {
     // should not make the agent forget which window it was working in.
     const next: Referents = { ...this.mutableReferents };
     if (patch.app !== undefined) (next as { app?: string }).app = patch.app;
-    if (patch.window !== undefined) (next as { window?: Referents['window'] }).window = patch.window;
+    if (patch.window !== undefined)
+      (next as { window?: Referents['window'] }).window = patch.window;
     if (patch.url !== undefined) (next as { url?: string }).url = patch.url;
     if (patch.path !== undefined) (next as { path?: string }).path = patch.path;
+    this.mutableReferents = next;
+  }
+
+  /** Forget a window once its identity can no longer be trusted as current. */
+  forgetWindow(): void {
+    if (!this.mutableReferents.window) return;
+    const next: Referents = { ...this.mutableReferents };
+    delete (next as { window?: Referents['window'] }).window;
     this.mutableReferents = next;
   }
 
@@ -133,9 +148,27 @@ export class AgentContext {
    * someone looks when "close it" closes the wrong thing.
    */
   observe(step: TaskStep): void {
-    if (step.status !== 'succeeded' && step.status !== 'succeeded_unverified') return;
-
     const input = asRecord(step.input);
+    // Window handles are short-lived OS identifiers. If a fresh read or action
+    // says the remembered handle no longer exists, stop presenting it as a
+    // usable target while retaining the application name as conversational
+    // context. A different failed target must not erase the current referent.
+    if (step.status !== 'succeeded' && step.status !== 'succeeded_unverified') {
+      const errorCode = step.result?.error?.code ?? step.error?.code;
+      const requestedHandle = num(input['handle']);
+      if (
+        errorCode === 'WINDOW_NOT_FOUND' &&
+        requestedHandle !== undefined &&
+        requestedHandle === this.mutableReferents.window?.handle &&
+        (step.tool.startsWith('desktop.') ||
+          step.tool === 'window.focus' ||
+          step.tool === 'window.close')
+      ) {
+        this.forgetWindow();
+      }
+      return;
+    }
+
     const data = asRecord(step.result?.data);
     const [namespace] = step.tool.split('.');
 
@@ -144,11 +177,37 @@ export class AgentContext {
         // `app.list` names nothing in particular; only acting on one app counts.
         if (step.tool === 'app.list') break;
         const name = str(data['app']) ?? str(input['name']);
-        if (name) this.note({ app: name });
+        if (name) {
+          // A new launch can change the foreground window, even when its later
+          // focus check fails. Do not leave the previous app's handle attached
+          // to the newly named app.
+          if (step.tool === 'app.launch') this.forgetWindow();
+          if (
+            step.tool === 'app.close' &&
+            step.verification?.status === 'verified' &&
+            this.mutableReferents.app?.toLowerCase() === name.toLowerCase()
+          ) {
+            this.forgetWindow();
+          }
+          this.note({ app: name });
+        }
         break;
       }
       case 'window':
       case 'screen': {
+        if (step.tool === 'window.close' && step.verification?.status === 'verified') {
+          const handle = num(data['handle']);
+          if (handle === this.mutableReferents.window?.handle) this.forgetWindow();
+          break;
+        }
+        // A focus call can return a candidate handle even when the OS kept a
+        // different window in front. Only a verified focus or active-window
+        // read is a safe referent for a later "it" or "this window" request.
+        if (step.tool !== 'window.focus' && step.tool !== 'screen.getActiveWindow') break;
+        // The active-window read is itself the observation, so its intrinsic
+        // verification is not-applicable. Focus, by contrast, needs an explicit
+        // foreground check before its target becomes the current referent.
+        if (step.tool === 'window.focus' && step.verification?.status !== 'verified') break;
         const handle = num(data['handle']);
         const title = str(data['title']);
         if (handle !== undefined && title !== undefined) {
@@ -194,7 +253,9 @@ export class AgentContext {
 export function describeReferents(referents: Referents): string | undefined {
   const lines: string[] = [];
   if (referents.app) lines.push(`  last application acted on: ${referents.app}`);
-  if (referents.window) lines.push(`  last window: "${referents.window.title}"`);
+  if (referents.window) {
+    lines.push(`  last window: "${referents.window.title}" (handle ${referents.window.handle})`);
+  }
   if (referents.url) lines.push(`  last web page: ${referents.url}`);
   if (referents.path) lines.push(`  last file or folder: ${referents.path}`);
   return lines.length > 0 ? lines.join('\n') : undefined;

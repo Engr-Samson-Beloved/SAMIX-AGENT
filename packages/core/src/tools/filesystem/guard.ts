@@ -86,7 +86,12 @@ export function toAbsolutePath(input: string): string {
   }
   expanded = expanded.replace(/%([^%]+)%/g, (match, name: string) => process.env[name] ?? match);
 
-  return path.resolve(expanded);
+  // Preserve Windows absolute-path semantics even when the core is built or
+  // tested on another host. Otherwise POSIX `path.resolve` prefixes the current
+  // directory, and the policy sees `<cwd>/C:/Windows` instead of the protected
+  // `C:/Windows` target.
+  const windowsAbsolute = /^[a-z]:[\\/]/i.test(expanded) || expanded.startsWith('\\\\');
+  return windowsAbsolute ? path.win32.resolve(expanded) : path.resolve(expanded);
 }
 
 /**
@@ -106,10 +111,14 @@ export function guardPath(
 
   if (decision.trust === 'blocked') {
     return {
-      error: err('ACTION_BLOCKED', `${absolute} is protected by security policy. ${decision.reason}`, {
-        recoverable: false,
-        details: { path: absolute, pattern: decision.matchedPattern },
-      }),
+      error: err(
+        'ACTION_BLOCKED',
+        `${absolute} is protected by security policy. ${decision.reason}`,
+        {
+          recoverable: false,
+          details: { path: absolute, pattern: decision.matchedPattern },
+        },
+      ),
     };
   }
 

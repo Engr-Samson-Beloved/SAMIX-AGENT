@@ -2,7 +2,7 @@
   "name": "samix-agent",
   "version": "0.1.0",
   "private": true,
-  "description": "SAMIX Agent - local-first autonomous Windows computer agent",
+  "description": "SAMIX Agent - local-first autonomous desktop agent for macOS and Windows",
   "author": "SamixTech",
   "license": "UNLICENSED",
   "type": "module",
@@ -32,11 +32,17 @@
     "check:windows": "pnpm build:packages && node scripts/check-windows.mjs",
     "setup:desktop": "node scripts/setup-desktop.mjs",
     "check:desktop": "pnpm build:packages && node scripts/check-desktop.mjs",
+    "check:packaged-runtime": "pnpm --filter @samix/desktop prepare:tauri && node scripts/smoke-packaged-runtime.mjs",
+    "check:mac-accessibility": "node scripts/check-mac-calculator.mjs",
+    "check:mac-calculator": "node scripts/check-mac-calculator.mjs",
+    "check:mac-wake": "node scripts/check-mac-wake.mjs",
     "tauri": "pnpm --filter @samix/desktop tauri",
     "verify": "pnpm typecheck && pnpm lint && pnpm test && pnpm smoke"
   },
   "pnpm": {
-    "onlyBuiltDependencies": ["esbuild"]
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
   },
   "devDependencies": {
     "@eslint/js": "^9.39.0",

@@ -77,7 +77,7 @@ export const SnapshotElementSchema = z.object({
   automationId: z.string(),
   runtimeId: z.string(),
   nativeHandle: z.number().int(),
-  /** `[x, y, width, height]` in PHYSICAL pixels, screen coordinates. */
+  /** `[x, y, width, height]` in screen coordinates (pixels on Windows, points on macOS). */
   bounds: z.tuple([z.number(), z.number(), z.number(), z.number()]),
   enabled: z.boolean(),
   patterns: z.array(z.string()),

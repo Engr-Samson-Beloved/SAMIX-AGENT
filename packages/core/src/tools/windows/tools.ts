@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { delay } from '../../agent/cancellation.js';
 import {
   err,
   ok,
@@ -134,6 +135,10 @@ type Target = {
   readonly app?: string | undefined;
 };
 
+/** A newly launched app can be running before it has exposed a usable window. */
+const FOCUS_WINDOW_APPEAR_TIMEOUT_MS = 1_500;
+const FOCUS_WINDOW_POLL_INTERVAL_MS = 150;
+
 async function resolveTarget(
   input: Target,
   apps: AppRegistry,
@@ -220,6 +225,37 @@ async function resolveTarget(
 }
 
 /**
+ * Give a known installed app a short window to publish its first window after
+ * launch. Process-start verification and window creation are separate events;
+ * checking only once makes a valid `open X` command intermittently fail on a
+ * busy Mac. Existing windows still take the fast path with one listing call.
+ */
+async function resolveFocusTarget(
+  input: Target,
+  apps: AppRegistry,
+  referents: WindowReferents,
+  uia: WindowAutomation,
+  signal?: AbortSignal,
+): Promise<Resolution | Rejection> {
+  let resolved = await resolveTarget(input, apps, referents, 'pick-topmost', uia);
+  if (!isRejection(resolved) || input.app === undefined) return resolved;
+
+  // Unknown process names retain the existing immediate behaviour. The retry
+  // is specifically for an installed app that was just launched and is still
+  // creating its window.
+  const installed = await apps.resolve(input.app).catch(() => undefined);
+  if (!installed) return resolved;
+
+  const deadline = Date.now() + FOCUS_WINDOW_APPEAR_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await delay(FOCUS_WINDOW_POLL_INTERVAL_MS, signal);
+    resolved = await resolveTarget(input, apps, referents, 'pick-topmost', uia);
+    if (!isRejection(resolved)) return resolved;
+  }
+  return resolved;
+}
+
+/**
  * Match an application name to its windows.
  *
  * Goes through the application registry first so that what a person says
@@ -232,7 +268,10 @@ async function windowsOfApp(
   open: readonly WindowInfo[],
   apps: AppRegistry,
 ): Promise<WindowInfo[]> {
-  const needle = name.trim().toLowerCase().replace(/\.exe$/, '');
+  const needle = name
+    .trim()
+    .toLowerCase()
+    .replace(/\.exe$/, '');
   const resolved = await apps.resolve(name).catch(() => undefined);
   const image = resolved?.imageName.toLowerCase().replace(/\.exe$/, '');
 
@@ -259,9 +298,7 @@ function decide(
   const top = matched[0]!;
   return {
     window: top,
-    how: label
-      ? `the frontmost of ${matched.length} ${label} ("${top.title}")`
-      : `"${top.title}"`,
+    how: label ? `the frontmost of ${matched.length} ${label} ("${top.title}")` : `"${top.title}"`,
   };
 }
 
@@ -410,11 +447,12 @@ export function createWindowFocusTool(
     verification: 'explicit',
     timeoutMs: 40_000,
 
-    async execute(input): Promise<ToolResult<FocusResult>> {
+    async execute(input, ctx): Promise<ToolResult<FocusResult>> {
       let resolved: Resolution | Rejection;
       try {
-        resolved = await resolveTarget(input, apps, referents(), 'pick-topmost', uia);
+        resolved = await resolveFocusTarget(input, apps, referents(), uia, ctx.signal);
       } catch (cause) {
+        if (ctx.signal.aborted) throw cause;
         return err('UNSUPPORTED_PLATFORM', String(cause), { recoverable: false });
       }
       if (isRejection(resolved)) {
@@ -447,7 +485,7 @@ export function createWindowFocusTool(
         // is more useful than a bare failure, because the user can see it.
         return verification(
           'unverified',
-          `Asked Windows to bring "${title}" forward — the window in front is now ` +
+          `Asked the system to bring "${title}" forward — the window in front is now ` +
             `"${active?.window.title ?? 'unknown'}", so it may not have taken focus.`,
         );
       } catch (cause) {
@@ -491,7 +529,8 @@ export function createWindowCloseTool(
     timeoutMs: 40_000,
 
     describeEffect(input): string {
-      const named = input.title ?? input.app ?? (input.handle ? `window ${input.handle}` : undefined);
+      const named =
+        input.title ?? input.app ?? (input.handle ? `window ${input.handle}` : undefined);
       return named
         ? `Close the ${named} window. Any unsaved work in it may be lost.`
         : 'Close the window you are currently looking at. Any unsaved work in it may be lost.';

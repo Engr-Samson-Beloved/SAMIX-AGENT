@@ -9,6 +9,7 @@
     "build": "pnpm build:vite",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "prepare:tauri": "pnpm --filter @samix/shared build && pnpm --filter @samix/core build && node ../../scripts/prepare-tauri-runtime.mjs",
     "dev": "tauri dev",
     "tauri": "tauri"
   },

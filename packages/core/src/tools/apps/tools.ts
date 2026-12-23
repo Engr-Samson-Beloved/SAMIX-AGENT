@@ -45,8 +45,14 @@ import {
  * the one place the agent starts a program the user named, and a shell would
  * make the executable path itself a command line.
  */
-export function launchDetached(executablePath: string, args: readonly string[]): number | undefined {
-  const child = spawn(executablePath, [...args], {
+export function launchDetached(
+  executablePath: string,
+  args: readonly string[],
+): number | undefined {
+  const macBundle = process.platform === 'darwin' && executablePath.toLowerCase().endsWith('.app');
+  const command = macBundle ? '/usr/bin/open' : executablePath;
+  const commandArgs = macBundle ? ['-a', executablePath, ...args] : [...args];
+  const child = spawn(command, commandArgs, {
     detached: true,
     stdio: 'ignore',
     shell: false,
@@ -69,7 +75,7 @@ export async function verifyRunning(app: DiscoveredApp, timeoutMs: number): Prom
   const deadline = Date.now() + Math.min(timeoutMs, 10_000);
   do {
     try {
-      if (await isProcessRunning(app.imageName)) {
+      if (await isProcessRunning(app.processPath ?? app.imageName)) {
         return verification('verified', `${app.displayName} is running (${app.imageName}).`);
       }
     } catch (cause) {
@@ -129,7 +135,9 @@ export function createAppLaunchTool(apps: AppRegistry): AgentTool<LaunchInput, L
         });
       }
 
-      const alreadyRunning = await isProcessRunning(app.imageName).catch(() => false);
+      const alreadyRunning = await isProcessRunning(app.processPath ?? app.imageName).catch(
+        () => false,
+      );
       const pid = launchDetached(app.executablePath, []);
 
       return ok({
@@ -170,7 +178,9 @@ export interface AppSummary {
   readonly running: boolean;
 }
 
-export function createAppListTool(apps: AppRegistry): AgentTool<ListAppsInput, { applications: AppSummary[] }> {
+export function createAppListTool(
+  apps: AppRegistry,
+): AgentTool<ListAppsInput, { applications: AppSummary[] }> {
   return {
     name: 'app.list',
     description:
@@ -187,7 +197,14 @@ export function createAppListTool(apps: AppRegistry): AgentTool<ListAppsInput, {
       const discovered = await apps.list();
       const running = new Set(
         await listProcesses()
-          .then((entries) => entries.map((entry) => entry.imageName.toLowerCase()))
+          .then((entries) =>
+            entries.flatMap((entry) =>
+              [entry.imageName, entry.executablePath].filter(
+                (value): value is string => value !== undefined,
+              ),
+            ),
+          )
+          .then((entries) => entries.map((entry) => entry.toLowerCase()))
           .catch(() => []),
       );
 
@@ -197,7 +214,7 @@ export function createAppListTool(apps: AppRegistry): AgentTool<ListAppsInput, {
         .map((app) => ({
           name: app.displayName,
           kind: app.kind,
-          running: running.has(app.imageName.toLowerCase()),
+          running: running.has((app.processPath ?? app.imageName).toLowerCase()),
         }));
 
       return ok({ applications });
@@ -247,7 +264,7 @@ export function createAppCloseTool(
       }
 
       try {
-        const { requested } = await closeProcess(app.imageName);
+        const { requested } = await closeProcess(app.processPath ?? app.imageName);
         if (requested === 0) {
           return err('APP_NOT_FOUND', `${app.displayName} is not running.`, {
             recoverable: false,
@@ -266,7 +283,7 @@ export function createAppCloseTool(
       if (!app) return verification('unverified', 'The application could no longer be resolved.');
 
       try {
-        const gone = await waitForProcessToExit(app.imageName);
+        const gone = await waitForProcessToExit(app.processPath ?? app.imageName);
         return gone
           ? verification('verified', `No ${app.imageName} process remains.`)
           : verification(

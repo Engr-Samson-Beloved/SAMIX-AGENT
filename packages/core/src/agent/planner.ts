@@ -94,6 +94,74 @@ export interface PlannedStep {
 }
 
 /**
+ * Ensure every launched app is focused and verified before a later UI action
+ * can run. The focus tool records the concrete handle for the next planner
+ * turn, which can then take a fresh accessibility snapshot.
+ *
+ * This boundary applies the guarantee to model, deterministic, continuation
+ * and recovery plans alike.
+ */
+export function ensureLaunchedAppsFocused(
+  planned: readonly PlannedStep[],
+  availableTools: readonly string[],
+  instruction?: string,
+): PlannedStep[] {
+  const withRequestedLaunch = [...planned];
+  const openIntent =
+    /^(?:please\s+)?(?:can|could|would\s+you\s+)?(?:please\s+)?(?:open|launch|start)\b/i.test(
+      instruction?.trim() ?? '',
+    );
+  if (openIntent && availableTools.includes('app.launch')) {
+    const requestedApp = planned
+      .filter((step) => step.tool === 'window.list' || step.tool === 'window.focus')
+      .map((step) => stringField(step.input, 'app'))
+      .find((name): name is string => name !== undefined);
+    if (
+      requestedApp &&
+      !planned.some(
+        (step) =>
+          step.tool === 'app.launch' &&
+          stringField(step.input, 'name')?.toLowerCase() === requestedApp.toLowerCase(),
+      )
+    ) {
+      withRequestedLaunch.unshift({
+        tool: 'app.launch',
+        input: { name: requestedApp },
+        description: `Open ${requestedApp} before inspecting its window`,
+      });
+    }
+  }
+
+  if (!availableTools.includes('window.focus')) return withRequestedLaunch;
+
+  const result: PlannedStep[] = [];
+  for (let index = 0; index < withRequestedLaunch.length; index++) {
+    const step = withRequestedLaunch[index]!;
+    result.push(step);
+    if (step.tool !== 'app.launch') continue;
+
+    const name = stringField(step.input, 'name');
+    if (!name) continue;
+    const next = withRequestedLaunch[index + 1];
+    const nextFocusApp = next?.tool === 'window.focus' ? stringField(next.input, 'app') : undefined;
+    if (nextFocusApp?.toLowerCase() === name.toLowerCase()) continue;
+
+    result.push({
+      tool: 'window.focus',
+      input: { app: name },
+      description: `Bring ${name} to the front and verify its window`,
+    });
+  }
+  return result;
+}
+
+function stringField(value: unknown, key: string): string | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const field = (value as Record<string, unknown>)[key];
+  return typeof field === 'string' && field.trim() !== '' ? field.trim() : undefined;
+}
+
+/**
  * Input to the REPORT stage of the loop (spec §77): the finished task, with
  * every step's result attached, so the answer can be written from what was
  * actually observed rather than from what was intended.
@@ -114,6 +182,12 @@ export interface Planner {
    * task, which is the safe default.
    */
   recover?(request: RecoveryRequest): Promise<PlanResult>;
+  /**
+   * Whether successful steps may have revealed information needed for another
+   * planning turn. Returning false lets a planner finish a self-contained
+   * request without paying for a redundant provider call.
+   */
+  shouldContinue?(request: ContinueRequest): boolean;
   /**
    * Decide what to do once every step from the current plan has succeeded,
    * now that their real results are visible.
@@ -177,8 +251,81 @@ export class RuleBasedPlanner implements Planner {
 
   constructor(private readonly registry: ToolRegistry) {}
 
+  /** Return a confident local plan, or undefined when the LLM should reason. */
+  async tryPlan(request: PlanRequest): Promise<PlanResult | undefined> {
+    const result = await this.plan(request);
+    return result.kind === 'reply' && result.message.startsWith("I don't yet understand that.")
+      ? undefined
+      : result;
+  }
+
   plan(request: PlanRequest): Promise<PlanResult> {
     const text = request.task.instruction.toLowerCase().trim();
+    const timed =
+      /^every (weekday|day) at (1[0-2]|[1-9]):([0-5]\d)\s*(am|pm),\s*(open [\p{L}\p{N}][\p{L}\p{N} ._-]{0,70})$/iu.exec(
+        request.task.instruction.trim(),
+      );
+    if (timed && request.availableTools.includes('scheduler.create')) {
+      const [, frequency, hour, minute, period, instruction] = timed;
+      const hour24 = (Number(hour) % 12) + (period!.toLowerCase() === 'pm' ? 12 : 0);
+      const time = `${String(hour24).padStart(2, '0')}:${minute}`;
+      const schedule =
+        frequency!.toLowerCase() === 'weekday'
+          ? { kind: 'weekly', daysOfWeek: [1, 2, 3, 4, 5], time }
+          : { kind: 'daily', time };
+      return Promise.resolve({
+        kind: 'steps',
+        steps: [
+          {
+            tool: 'scheduler.create',
+            description: request.task.instruction,
+            input: { name: instruction, instruction, schedule },
+          },
+        ],
+      });
+    }
+    const commandText = request.task.instruction
+      .trim()
+      .replace(/^(?:please[,\s]+|(?:can|could|would)\s+you(?:\s+please)?\s+)/iu, '')
+      .replace(/[.!?]+$/u, '')
+      .replace(/\s+(?:for me|please)$/iu, '')
+      .trim();
+    const desktopCaptureIntent =
+      /\b(?:screenshot|screen\s+shot|screen\s+capture|capture\s+(?:my\s+|the\s+|current\s+)?screen)\b/i.test(
+        commandText,
+      ) && !/\b(?:browser|web\s*page|website|page)\b/i.test(commandText);
+    if (desktopCaptureIntent && !request.availableTools.includes('screen.capture')) {
+      return Promise.resolve({
+        kind: 'reply',
+        message:
+          'I cannot capture your desktop yet. A keyboard shortcut does not give SAMIX an image to inspect or verify, and desktop screen capture is not available.',
+      });
+    }
+    const command =
+      /^(open|launch|start|close|quit|exit)\s+([\p{L}\p{N}][\p{L}\p{N} ._-]{0,70})$/iu.exec(
+        commandText,
+      );
+    if (command && !/\b(and|then|after|before|at|if|unless|in \d+)\b/i.test(command[2]!)) {
+      const tool = /^(close|quit|exit)$/i.test(command[1]!) ? 'app.close' : 'app.launch';
+      if (request.availableTools.includes(tool)) {
+        const name = command[2]!.trim();
+        return Promise.resolve({
+          kind: 'steps',
+          steps: [
+            { tool, input: { name }, description: `${command[1]} ${name}` },
+            ...(tool === 'app.launch' && request.availableTools.includes('window.focus')
+              ? [
+                  {
+                    tool: 'window.focus',
+                    input: { app: name },
+                    description: `Bring ${name} to the front and verify its window`,
+                  },
+                ]
+              : []),
+          ],
+        });
+      }
+    }
 
     // Rule 1 — questions about the agent itself.
     if (
@@ -200,7 +347,9 @@ export class RuleBasedPlanner implements Planner {
     // Rule 2 — questions about the machine.
     if (
       this.registry.has('system.getInfo') &&
-      /\b(system|computer|machine|windows version|os|cpu|memory|ram|hostname|username|this pc)\b/.test(text)
+      /\b(system|computer|machine|windows version|os|cpu|memory|ram|hostname|username|this pc)\b/.test(
+        text,
+      )
     ) {
       const sections = selectSections(text);
       return Promise.resolve({
@@ -211,6 +360,51 @@ export class RuleBasedPlanner implements Planner {
             tool: 'system.getInfo',
             input: sections ? { sections } : {},
           },
+        ],
+      });
+    }
+
+    // Rule 2b — report the actual foreground app without spending a model call.
+    if (
+      request.availableTools.includes('screen.getActiveWindow') &&
+      /\b(?:current|active|foreground|focused|open)\s+window\b|\b(?:which|what)\s+(?:window|app|application)(?:\s+is)?\s+(?:currently\s+)?(?:active|open|in front|focused)\b|\bwhat(?:'s| is)\s+(?:currently\s+)?(?:in front|open)\b/.test(
+        text,
+      )
+    ) {
+      return Promise.resolve({
+        kind: 'steps',
+        steps: [
+          {
+            description: 'Read the window currently in front on your desktop',
+            tool: 'screen.getActiveWindow',
+            input: {},
+          },
+        ],
+      });
+    }
+
+    // Open Calculator first, then ask for the missing expression. A vague
+    // request to "make some calculations" is not enough information to press
+    // controls or invent numbers on the user's behalf.
+    if (
+      /^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?calculator\s+(?:and|then)\s+(?:make|do|perform)\s+(?:some\s+)?(?:simple\s+)?math(?:ematical)?\s+calculations?\s*[.!?]*$/i.test(
+        commandText,
+      ) &&
+      request.availableTools.includes('app.launch')
+    ) {
+      return Promise.resolve({
+        kind: 'steps',
+        steps: [
+          { tool: 'app.launch', input: { name: 'Calculator' }, description: 'Open Calculator' },
+          ...(request.availableTools.includes('window.focus')
+            ? [
+                {
+                  tool: 'window.focus',
+                  input: { app: 'Calculator' },
+                  description: 'Bring Calculator to the front and verify its window',
+                },
+              ]
+            : []),
         ],
       });
     }
@@ -228,10 +422,21 @@ export class RuleBasedPlanner implements Planner {
     return Promise.resolve({
       kind: 'reply',
       message:
-        `I don't yet understand that. Natural-language planning arrives in Phase 3, when the LLM is connected. ` +
-        `Right now I can answer questions about this computer or about my own status. ` +
-        `Available tools: ${request.availableTools.join(', ') || 'none'}.`,
+        "I don't yet understand that. Try “Open Calculator” or “What system am I on?” " +
+        'For broader requests, add an AI provider key or test the saved connection in Settings → AI planning.',
     });
+  }
+
+  summarise(request: SummaryRequest): Promise<string | undefined> {
+    if (
+      /^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?calculator\s+(?:and|then)\s+(?:make|do|perform)\s+(?:some\s+)?(?:simple\s+)?math(?:ematical)?\s+calculations?\s*[.!?]*$/i.test(
+        request.task.instruction.trim(),
+      ) &&
+      request.task.steps.some((step) => step.tool === 'app.launch' && step.status === 'succeeded')
+    ) {
+      return Promise.resolve('Calculator is open. Which expression should I calculate?');
+    }
+    return Promise.resolve(undefined);
   }
 
   /**

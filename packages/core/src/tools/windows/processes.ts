@@ -34,6 +34,7 @@ const execFileAsync = promisify(execFile);
 const SYSTEM32 = path.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32');
 const TASKLIST = path.join(SYSTEM32, 'tasklist.exe');
 const TASKKILL = path.join(SYSTEM32, 'taskkill.exe');
+const PS = '/bin/ps';
 
 /**
  * A Windows image name: `chrome.exe`, `Code.exe`.
@@ -50,6 +51,7 @@ export function isValidImageName(name: string): boolean {
 
 export interface RunningProcess {
   readonly imageName: string;
+  readonly executablePath?: string;
   readonly pid: number;
   readonly memoryKb: number;
 }
@@ -65,8 +67,35 @@ export class ProcessQueryError extends Error {}
  * is how you end up truncating long image names on some machines and not others.
  */
 export async function listProcesses(timeoutMs = 10_000): Promise<RunningProcess[]> {
+  if (process.platform === 'darwin') {
+    let stdout: string;
+    try {
+      ({ stdout } = await execFileAsync(PS, ['-axo', 'pid=,rss=,comm='], {
+        timeout: timeoutMs,
+        shell: false,
+        maxBuffer: 8 * 1024 * 1024,
+      }));
+    } catch (cause) {
+      throw new ProcessQueryError(`Could not list processes: ${String(cause)}`);
+    }
+
+    return stdout
+      .split('\n')
+      .map((line): RunningProcess | undefined => {
+        const match = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+        if (!match) return undefined;
+        return {
+          pid: Number.parseInt(match[1]!, 10),
+          memoryKb: Number.parseInt(match[2]!, 10) || 0,
+          imageName: path.basename(match[3]!),
+          executablePath: match[3]!,
+        };
+      })
+      .filter((entry): entry is RunningProcess => entry !== undefined);
+  }
+
   if (process.platform !== 'win32') {
-    throw new ProcessQueryError('Process listing is only implemented for Windows.');
+    throw new ProcessQueryError('Process listing is implemented for Windows and macOS only.');
   }
 
   let stdout: string;
@@ -116,8 +145,19 @@ export async function listProcesses(timeoutMs = 10_000): Promise<RunningProcess[
  * and silently match nothing, which is a worse failure than an error.
  */
 export async function isProcessRunning(imageName: string, timeoutMs = 10_000): Promise<boolean> {
+  if (process.platform === 'darwin') {
+    if (!isSafeMacProcessIdentifier(imageName)) {
+      throw new ProcessQueryError(`Implausible process identifier: ${imageName}`);
+    }
+    const target = imageName.toLowerCase();
+    return (await listProcesses(timeoutMs)).some((entry) =>
+      imageName.includes('/')
+        ? entry.executablePath?.toLowerCase() === target
+        : entry.imageName.toLowerCase() === target,
+    );
+  }
   if (process.platform !== 'win32') {
-    throw new ProcessQueryError('Process listing is only implemented for Windows.');
+    throw new ProcessQueryError('Process listing is implemented for Windows and macOS only.');
   }
   if (!isValidImageName(imageName)) {
     throw new ProcessQueryError(`Implausible image name: ${imageName}`);
@@ -153,10 +193,7 @@ export async function isProcessRunning(imageName: string, timeoutMs = 10_000): P
  * were closing perfectly well, which reaches the user as a failure. Cheap to
  * poll now that {@link isProcessRunning} filters server-side.
  */
-export async function waitForProcessToExit(
-  imageName: string,
-  timeoutMs = 6_000,
-): Promise<boolean> {
+export async function waitForProcessToExit(imageName: string, timeoutMs = 6_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     if (!(await isProcessRunning(imageName))) return true;
@@ -182,6 +219,34 @@ export async function closeProcess(
   imageName: string,
   timeoutMs = 15_000,
 ): Promise<{ requested: number }> {
+  if (process.platform === 'darwin') {
+    if (!isSafeMacProcessIdentifier(imageName)) {
+      throw new ProcessQueryError(
+        `Refusing to act on an implausible process identifier: ${imageName}`,
+      );
+    }
+    const before = (await listProcesses(timeoutMs)).filter(
+      (entry) =>
+        imageName.includes('/')
+          ? entry.executablePath?.toLowerCase() === imageName.toLowerCase()
+          : entry.imageName.toLowerCase() === imageName.toLowerCase(),
+    );
+    for (const entry of before) {
+      try {
+        // SIGTERM is a graceful request, unlike SIGKILL. Applications remain
+        // free to refuse it or present their normal save workflow; verification
+        // below reports whether they actually exited.
+        process.kill(entry.pid, 'SIGTERM');
+      } catch (cause) {
+        const code = (cause as NodeJS.ErrnoException).code;
+        if (code !== 'ESRCH') {
+          throw new ProcessQueryError(`Could not close ${imageName}: ${String(cause)}`);
+        }
+      }
+    }
+    return { requested: before.length };
+  }
+
   if (!isValidImageName(imageName)) {
     throw new ProcessQueryError(`Refusing to act on an implausible image name: ${imageName}`);
   }
@@ -206,6 +271,12 @@ export async function closeProcess(
     }
   }
   return { requested: before.length };
+}
+
+function isSafeMacProcessIdentifier(name: string): boolean {
+  if (name.length === 0 || name.length > 1024 || name.includes('\0')) return false;
+  if (name.startsWith('/')) return path.isAbsolute(name) && !name.includes('/../');
+  return !name.includes('/') && !name.includes('\\') && name !== '.' && name !== '..';
 }
 
 /**

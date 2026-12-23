@@ -38,7 +38,12 @@ export interface PathDecision {
 export function normalisePath(input: string): string {
   // Resolve first: this collapses `..` segments, which is what stops
   // `C:\Users\me\Documents\..\..\..\Windows\System32` from reading as trusted.
-  const resolved = path.resolve(input);
+  // Security policy is also exercised from non-Windows development hosts. A
+  // Windows absolute path must keep Windows semantics there: POSIX `resolve`
+  // would turn `C:/Windows` into `<cwd>/C:/Windows`, causing the deny list to
+  // miss the exact paths it exists to protect.
+  const windowsAbsolute = /^[a-z]:[\\/]/i.test(input) || input.startsWith('\\\\');
+  const resolved = windowsAbsolute ? path.win32.resolve(input) : path.resolve(input);
   return resolved.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
 
@@ -55,6 +60,10 @@ export function normalisePath(input: string): string {
  * everything beneath it.
  */
 export function matchesPattern(normalisedPath: string, pattern: string): boolean {
+  // Keep this helper safe when called directly as well as through PathPolicy.
+  // Its public name describes the expected input, but accepting Windows' other
+  // separator costs nothing and avoids a platform-dependent policy result.
+  normalisedPath = normalisedPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
   const p = pattern.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 
   if (!/[*?]/.test(p)) {

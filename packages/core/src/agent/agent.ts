@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import {
   err,
   toToolError,
+  verification as makeVerification,
   type AgentMode,
   type AgentState,
   type AgentStatus,
@@ -20,9 +22,25 @@ import { classifyResponse } from './affirmative.js';
 import { CancellationToken } from './cancellation.js';
 import { AgentContext } from './context.js';
 import { createActionBudget, type ActionBudget, type StepExecutor } from './executor.js';
-import { toTaskSteps, type ConversationTurn, type PlanResult, type Planner } from './planner.js';
+import {
+  ensureLaunchedAppsFocused,
+  toTaskSteps,
+  type ContinueRequest,
+  type ConversationTurn,
+  type PlanResult,
+  type Planner,
+} from './planner.js';
 import { AgentStateMachine } from './state-machine.js';
 import { type TaskManager } from './task-manager.js';
+
+type ConfirmationResumeState = 'planning' | 'executing' | 'verifying' | 'recovering';
+
+interface PendingConfirmation {
+  readonly request: ConfirmationRequest;
+  readonly resolve: (approved: boolean) => void;
+  readonly resumeState: ConfirmationResumeState;
+  readonly allowApproveRemaining: boolean;
+}
 
 /**
  * How many completed exchanges the planner is shown.
@@ -87,9 +105,7 @@ export class Agent {
   private readonly subsystems = new Map<string, SubsystemStatus>();
 
   private token = new CancellationToken();
-  private pendingConfirmation:
-    | { request: ConfirmationRequest; resolve: (approved: boolean) => void }
-    | undefined;
+  private pendingConfirmation: PendingConfirmation | undefined;
   /** Set when the user approves the remainder of the current task. */
   private taskApproved = false;
   /** Latched by emergency stop; blocks new work until cleared. */
@@ -143,11 +159,23 @@ export class Agent {
 
   status(): AgentStatus {
     const activeTask = this.deps.tasks.activeTask;
+    const referents = this.context.referents;
+    const lastTarget =
+      referents.app !== undefined || referents.window !== undefined
+        ? {
+            ...(referents.app !== undefined ? { app: referents.app } : {}),
+            windowVerified: referents.window !== undefined,
+          }
+        : undefined;
     return {
       state: this.machine.state,
+      stopped: this.stopped,
       mode: this.mode,
+      ...(lastTarget ? { lastTarget } : {}),
       ...(activeTask ? { currentTask: activeTask } : {}),
-      ...(this.pendingConfirmation ? { pendingConfirmation: this.pendingConfirmation.request } : {}),
+      ...(this.pendingConfirmation
+        ? { pendingConfirmation: this.pendingConfirmation.request }
+        : {}),
       ready: [...this.subsystems.values()].every(
         (s) => s.status === 'ready' || s.status === 'not-implemented',
       ),
@@ -183,15 +211,26 @@ export class Agent {
    * await the run. Everything the UI needs arrives as events, which is what
    * keeps the interface responsive during long automation (spec §76).
    */
-  submit(instruction: string, source: Task['source']): { taskId: string } {
+  submit(
+    instruction: string,
+    source: Task['source'],
+    resumedFromTaskId?: string,
+  ): { taskId: string } {
     if (this.stopped) {
-      throw new Error('Agent is stopped after an emergency stop. Resume it before submitting work.');
+      throw new Error(
+        'Agent is stopped after an emergency stop. Resume it before submitting work.',
+      );
     }
     if (this.deps.tasks.hasActiveTask) {
       throw new Error('A task is already running. Cancel it before starting another.');
     }
+    if (this.deps.tasks.persistenceConfigured && !this.deps.tasks.persistent) {
+      throw new Error(
+        `SAMIX cannot start a task because task history is unavailable: ${this.deps.tasks.persistenceDetail ?? 'unknown storage error'}`,
+      );
+    }
 
-    const task = this.deps.tasks.create(instruction, source, this.mode);
+    const task = this.deps.tasks.create(instruction, source, this.mode, resumedFromTaskId);
     this.token = new CancellationToken();
     this.taskApproved = false;
     this.actionBudget = createActionBudget(
@@ -205,6 +244,45 @@ export class Agent {
     // the task to a terminal state.
     void this.run(task.id);
     return { taskId: task.id };
+  }
+
+  /**
+   * Replan an interrupted task only when every step that may have run was
+   * read-only. Previous read results are context, not current machine state;
+   * the new task observes the machine again before deciding what to do.
+   */
+  resumeInterruptedTask(taskId: string): { taskId: string } {
+    const prior = this.deps.tasks.find(taskId);
+    if (!prior || prior.status !== 'interrupted') {
+      throw new Error('Only a task interrupted by a SAMIX restart can be resumed.');
+    }
+
+    const unsafeStep = prior.steps.find((step) => {
+      const previousStatus = step.interruptedFromStatus;
+      const definitelyNotStarted =
+        previousStatus === 'pending' || previousStatus === 'awaiting_confirmation';
+      const mayHaveRun =
+        !definitelyNotStarted &&
+        (step.attempts > 0 ||
+          step.status === 'succeeded' ||
+          step.status === 'succeeded_unverified' ||
+          step.status === 'failed' ||
+          step.status === 'running' ||
+          step.status === 'verifying');
+      return mayHaveRun && this.deps.registry.get(step.tool)?.permission !== 'read';
+    });
+
+    if (unsafeStep) {
+      throw new Error(
+        `SAMIX will not auto-resume this task because "${unsafeStep.description}" may have changed computer state. Review it, then submit a fresh request if you still want the action.`,
+      );
+    }
+
+    this.log.info('resuming an interrupted task after fresh planning', {
+      previousTaskId: prior.id,
+      attemptedReadOnlySteps: prior.steps.filter((step) => step.attempts > 0).length,
+    });
+    return this.submit(prior.instruction, 'text', prior.id);
   }
 
   // -------------------------------------------------------------------------
@@ -233,6 +311,8 @@ export class Agent {
       // ---- plan ---------------------------------------------------------
       this.machine.transition('planning');
       const plan = await this.decide();
+      if (this.deps.tasks.activeTask?.id !== taskId) return;
+      this.token.throwIfCancelled();
 
       if (plan.kind === 'reply') {
         this.complete(plan.message);
@@ -264,17 +344,23 @@ export class Agent {
         this.fail(err('INTERNAL_ERROR', plan.reason, { recoverable: false }).error!, plan.reason);
         return;
       }
-      if (plan.steps.length === 0) {
+      const availableTools = this.deps.registry.availableIn(this.mode).map((tool) => tool.name);
+      const plannedSteps = ensureLaunchedAppsFocused(
+        plan.steps,
+        availableTools,
+        this.requireTask().instruction,
+      );
+      if (plannedSteps.length === 0) {
         this.complete('There was nothing to do.');
         return;
       }
-      if (plan.steps.length > config.automation.maxStepsPerTask) {
-        const reason = `The plan needs ${plan.steps.length} steps, over the ${config.automation.maxStepsPerTask}-step limit.`;
+      if (plannedSteps.length > config.automation.maxStepsPerTask) {
+        const reason = `The plan needs ${plannedSteps.length} steps, over the ${config.automation.maxStepsPerTask}-step limit.`;
         this.fail(err('ACTION_BLOCKED', reason, { recoverable: false }).error!, reason);
         return;
       }
 
-      const steps = toTaskSteps(plan.steps);
+      const steps = toTaskSteps(plannedSteps);
       this.deps.tasks.setSteps(steps);
       publish(this.deps.bus, { type: 'agent.plan.created', taskId, steps });
       publish(this.deps.bus, { type: 'task.updated', task: this.requireTask() });
@@ -299,7 +385,10 @@ export class Agent {
       let guard = 0;
       roundLoop: for (let round = 0; ; round++) {
         for (;;) {
-          if (++guard > config.automation.maxStepsPerTask * (config.automation.maxStepRetries + 2)) {
+          if (
+            ++guard >
+            config.automation.maxStepsPerTask * (config.automation.maxStepRetries + 2)
+          ) {
             // Belt and braces: the per-step retry cap should make this
             // unreachable, but an unbounded loop next to the user's filesystem
             // deserves a second bound.
@@ -316,6 +405,7 @@ export class Agent {
           if (!step) break;
 
           const finished = await this.runStep(step, config, taskId);
+          if (this.deps.tasks.activeTask?.id !== taskId) return;
           if (finished === 'abort') return;
         }
 
@@ -326,22 +416,31 @@ export class Agent {
         if (round + 1 >= config.automation.maxContinuationRounds) break roundLoop;
         if (!this.deps.planner.continue) break roundLoop;
 
-        this.token.throwIfCancelled();
-        publish(this.deps.bus, {
-          type: 'agent.thinking',
-          note: 'checking whether the task actually needs anything else',
-        });
-
-        const completedSteps = this.requireTask().steps;
-        const continuation = await this.deps.planner.continue({
+        const continuationRequest: ContinueRequest = {
           task: this.requireTask(),
           mode: this.mode,
           availableTools: this.deps.registry.availableIn(this.mode).map((t) => t.name),
           history: this.conversation(),
           referents: this.context.referents,
           signal: this.token.signal,
-          completedSteps,
+          completedSteps: this.requireTask().steps,
+        };
+        if (this.deps.planner.shouldContinue?.(continuationRequest) === false) {
+          this.log.debug('skipping a redundant continuation check for a self-contained task', {
+            taskId,
+          });
+          break roundLoop;
+        }
+
+        this.token.throwIfCancelled();
+        publish(this.deps.bus, {
+          type: 'agent.thinking',
+          note: 'checking whether the task actually needs anything else',
         });
+
+        const continuation = await this.deps.planner.continue(continuationRequest);
+        if (this.deps.tasks.activeTask?.id !== taskId) return;
+        this.token.throwIfCancelled();
 
         if (continuation.kind === 'clarify') {
           this.complete(continuation.question);
@@ -358,27 +457,43 @@ export class Agent {
           this.complete(continuation.message);
           return;
         }
+        if (continuation.kind === 'give-up') {
+          this.fail(
+            err('ACTION_BLOCKED', continuation.reason, { recoverable: false }).error!,
+            continuation.reason,
+          );
+          return;
+        }
         if (continuation.kind !== 'steps' || continuation.steps.length === 0) {
-          // 'reply' or 'give-up': the planner has nothing more to add. Nothing
+          // A reply means the planner has nothing more to add. Nothing
           // that already succeeded is undone by that — go straight to the
           // report below, exactly as if this had been the whole plan.
           break roundLoop;
         }
 
-        const nextTotal = completedSteps.length + continuation.steps.length;
+        const availableTools = this.deps.registry.availableIn(this.mode).map((tool) => tool.name);
+        const plannedContinuation = ensureLaunchedAppsFocused(
+          continuation.steps,
+          availableTools,
+          continuationRequest.task.instruction,
+        );
+        const nextTotal = continuationRequest.completedSteps.length + plannedContinuation.length;
         if (nextTotal > config.automation.maxStepsPerTask) {
           // Unlike the identical check on the very first plan, nothing is
           // discarded here on purpose: real, verified work has already
           // happened this task, and a step-count guard is not a reason to
           // report it as failed.
-          this.log.warn('continuation plan would exceed the step limit; stopping with what succeeded', {
-            wouldBe: nextTotal,
-            limit: config.automation.maxStepsPerTask,
-          });
+          this.log.warn(
+            'continuation plan would exceed the step limit; stopping with what succeeded',
+            {
+              wouldBe: nextTotal,
+              limit: config.automation.maxStepsPerTask,
+            },
+          );
           break roundLoop;
         }
 
-        const added = toTaskSteps(continuation.steps, completedSteps.length);
+        const added = toTaskSteps(plannedContinuation, continuationRequest.completedSteps.length);
         this.deps.tasks.appendSteps(added);
         publish(this.deps.bus, { type: 'task.updated', task: this.requireTask() });
         this.log.info('continuation plan created', { round: round + 1, steps: added.length });
@@ -387,8 +502,12 @@ export class Agent {
       // ---- verify + report ----------------------------------------------
       this.machine.transition('verifying');
       this.deps.tasks.setStatus('verifying');
-      this.complete(await this.report());
+      const summary = await this.report();
+      if (this.deps.tasks.activeTask?.id !== taskId) return;
+      this.token.throwIfCancelled();
+      this.complete(summary);
     } catch (cause) {
+      if (this.deps.tasks.activeTask?.id !== taskId) return;
       if (this.token.cancelled) {
         this.cancelTask(this.token.detail || 'Cancelled.');
         return;
@@ -464,8 +583,14 @@ export class Agent {
       attempts: step.attempts + 1,
     });
     publish(this.deps.bus, { type: 'task.updated', task: this.requireTask() });
+    if (this.deps.tasks.persistenceConfigured && !this.deps.tasks.persistent) {
+      const message =
+        'Task history became unavailable. SAMIX stopped before starting the requested action.';
+      this.fail(err('ACTION_BLOCKED', message, { recoverable: false }).error!, message);
+      return 'abort';
+    }
 
-    const outcome = await this.deps.executor.execute(step, {
+    let outcome = await this.deps.executor.execute(step, {
       taskId,
       mode: this.mode,
       automation: { alwaysConfirm: config.automation.alwaysConfirm },
@@ -477,6 +602,38 @@ export class Agent {
       taskApproved: this.taskApproved,
       actionBudget: this.actionBudget,
     });
+    if (this.deps.tasks.activeTask?.id !== taskId) return 'abort';
+
+    // App launch and window inspection are separate capabilities on macOS. If
+    // LaunchServices started the app but Accessibility could not expose its
+    // window, preserve the verified launch and report focus as unverified. A
+    // missing focus observation must never turn into a made-up window target.
+    if (
+      step.tool === 'window.focus' &&
+      outcome.status === 'failed' &&
+      (outcome.result.error?.code === 'UNSUPPORTED_PLATFORM' ||
+        outcome.result.error?.code === 'WINDOW_NOT_FOUND')
+    ) {
+      const focusApp = cleanText(asRecord(step.input)?.['app']);
+      const launched = focusApp
+        ? this.requireTask().steps.some((candidate) => {
+            if (candidate.tool !== 'app.launch' || candidate.status !== 'succeeded') return false;
+            const launchApp = cleanText(asRecord(candidate.input)?.['name']);
+            return launchApp?.toLowerCase() === focusApp.toLowerCase();
+          })
+        : false;
+      const focusError = outcome.result.error;
+      if (launched && focusApp && focusError) {
+        outcome = {
+          ...outcome,
+          status: 'succeeded_unverified',
+          verification: makeVerification(
+            'unverified',
+            `${focusApp} was launched, but SAMIX could not verify its window: ${focusError.message}`,
+          ),
+        };
+      }
+    }
 
     // The executor moves us through observe/verify conceptually; reflect that in
     // the machine so the UI shows what is actually happening.
@@ -492,6 +649,13 @@ export class Agent {
       ...(outcome.result.error ? { error: outcome.result.error } : {}),
     });
 
+    if (this.deps.tasks.persistenceConfigured && !this.deps.tasks.persistent) {
+      const message =
+        'Task history became unavailable after this action. SAMIX stopped before starting another action.';
+      this.fail(err('ACTION_BLOCKED', message, { recoverable: false }).error!, message);
+      return 'abort';
+    }
+
     // Learn what this step was about, so "it", "that" and "this window" have
     // something concrete to point at next turn (spec §80). Driven from the
     // finished step, because the interesting facts — the URL a redirect actually
@@ -500,6 +664,57 @@ export class Agent {
     if (finished) this.context.observe(finished);
 
     publish(this.deps.bus, { type: 'task.updated', task: updated });
+
+    // A task may have requested both an app launch and work inside that app.
+    // When macOS Accessibility cannot expose the launched window, do not let a
+    // later window.list/snapshot/action fail noisily or target an unknown
+    // foreground window. Keep the successful launch and stop before those steps.
+    if (
+      step.tool === 'window.focus' &&
+      outcome.status === 'succeeded_unverified' &&
+      (outcome.result.error?.code === 'UNSUPPORTED_PLATFORM' ||
+        outcome.result.error?.code === 'WINDOW_NOT_FOUND')
+    ) {
+      const focusApp = cleanText(asRecord(step.input)?.['app']);
+      const launched = focusApp
+        ? updated.steps.some((candidate) => {
+            if (candidate.tool !== 'app.launch' || candidate.status !== 'succeeded') return false;
+            const launchApp = cleanText(asRecord(candidate.input)?.['name']);
+            return launchApp?.toLowerCase() === focusApp.toLowerCase();
+          })
+        : false;
+      const pendingSteps = updated.steps.some(
+        (candidate) => candidate.id !== step.id && candidate.status === 'pending',
+      );
+      const requestedCalculation = /\b(?:math|calculat(?:e|ion|ions))\b/i.test(
+        this.requireTask().instruction,
+      );
+      if (launched && focusApp && (pendingSteps || requestedCalculation)) {
+        const focusError = outcome.result.error;
+        const reason =
+          focusError?.code === 'UNSUPPORTED_PLATFORM'
+            ? 'Enable SAMIX Agent in System Settings → Privacy & Security → Accessibility, then restart SAMIX Agent.'
+            : `The ${focusApp} window did not become available to SAMIX.`;
+        for (const candidate of updated.steps) {
+          if (candidate.status !== 'pending') continue;
+          this.deps.tasks.updateStep(candidate.id, {
+            status: 'skipped',
+            finishedAt: new Date().toISOString(),
+            error: {
+              code: focusError?.code ?? 'UNSUPPORTED_PLATFORM',
+              message: reason,
+              recoverable: false,
+            },
+          });
+        }
+        publish(this.deps.bus, { type: 'task.updated', task: this.requireTask() });
+        const stoppedDetail = requestedCalculation
+          ? `${focusApp} was launched, but I could not inspect or control its window, so I did not perform the calculation.`
+          : `${focusApp} was launched. I stopped before the remaining steps because I could not inspect or control its window.`;
+        this.complete(`${stoppedDetail} ${reason}`);
+        return 'abort';
+      }
+    }
 
     if (outcome.status === 'succeeded' || outcome.status === 'succeeded_unverified') {
       return 'continue';
@@ -541,6 +756,8 @@ export class Agent {
       error,
       attempt: attempts,
     });
+    if (this.deps.tasks.activeTask?.id !== taskId) return 'abort';
+    this.token.throwIfCancelled();
 
     if (!recovery || recovery.kind === 'give-up') {
       const reason =
@@ -563,16 +780,16 @@ export class Agent {
           taskId,
         });
       }
-      this.complete(
-        recovery.kind === 'clarify'
-          ? recovery.question
-          : recovery.message,
-      );
+      this.complete(recovery.kind === 'clarify' ? recovery.question : recovery.message);
       return 'abort';
     }
 
     // Replace the remaining plan with the recovery steps.
-    const replacement = toTaskSteps(recovery.steps, step.index + 1);
+    const availableTools = this.deps.registry.availableIn(this.mode).map((tool) => tool.name);
+    const replacement = toTaskSteps(
+      ensureLaunchedAppsFocused(recovery.steps, availableTools, this.requireTask().instruction),
+      step.index + 1,
+    );
     this.deps.tasks.appendSteps(replacement);
     this.deps.tasks.setStatus('executing');
     this.log.info('recovery plan created', { steps: replacement.length });
@@ -584,6 +801,61 @@ export class Agent {
   // -------------------------------------------------------------------------
 
   /**
+   * Ask before computer-derived observations are sent to a hosted model.
+   * Only content categories and provider/model names appear in the prompt.
+   */
+  async requestProviderDataConsent(request: {
+    readonly taskId: string;
+    readonly phase: 'plan' | 'recover' | 'continue' | 'summarise';
+    readonly provider: string;
+    readonly model: string;
+    readonly sources: readonly string[];
+  }): Promise<boolean> {
+    const task = this.deps.tasks.activeTask;
+    const resumeState = this.machine.state;
+    if (!task || task.id !== request.taskId) {
+      this.log.warn('blocked hosted-model data transfer outside an active task', {
+        taskId: request.taskId,
+        phase: request.phase,
+        state: resumeState,
+      });
+      return false;
+    }
+    if (
+      resumeState !== 'planning' &&
+      resumeState !== 'executing' &&
+      resumeState !== 'verifying' &&
+      resumeState !== 'recovering'
+    ) {
+      this.log.warn('blocked hosted-model data transfer outside a pausable task state', {
+        taskId: request.taskId,
+        phase: request.phase,
+        state: resumeState,
+      });
+      return false;
+    }
+
+    const confirmation: ConfirmationRequest = {
+      id: `cnf_${randomUUID().slice(0, 8)}`,
+      taskId: task.id,
+      stepId: `provider-data-${request.phase}`,
+      tool: 'llm.shareComputerContext',
+      permission: 'external',
+      effect: `Send computer observations to ${request.provider} (${request.model})?`,
+      reason:
+        'The AI needs information it just read from your computer to decide what to do next. Approving shares the categories below with this provider for this task.',
+      facts: [
+        { label: 'Provider', value: request.provider },
+        { label: 'Model', value: request.model },
+        { label: 'Data', value: request.sources.join(', ') || 'computer information' },
+      ],
+      requestedAt: new Date().toISOString(),
+    };
+
+    return this.waitForConfirmation(confirmation, resumeState, false);
+  }
+
+  /**
    * Gate handed to the executor. Resolves when the user answers.
    *
    * There is intentionally no timeout: spec §94 says the system must pause and
@@ -591,6 +863,14 @@ export class Agent {
    * reject this promise — so it can never hang unrecoverably.
    */
   readonly confirmationGate = (request: ConfirmationRequest): Promise<boolean> => {
+    return this.waitForConfirmation(request, 'executing', true);
+  };
+
+  private waitForConfirmation(
+    request: ConfirmationRequest,
+    resumeState: ConfirmationResumeState,
+    allowApproveRemaining: boolean,
+  ): Promise<boolean> {
     if (this.pendingConfirmation) {
       return Promise.reject(new Error('A confirmation is already pending.'));
     }
@@ -629,6 +909,8 @@ export class Agent {
 
       this.pendingConfirmation = {
         request,
+        resumeState,
+        allowApproveRemaining,
         resolve: (approved) => {
           this.token.signal.removeEventListener('abort', onAbort);
           this.pendingConfirmation = undefined;
@@ -636,7 +918,7 @@ export class Agent {
         },
       };
     });
-  };
+  }
 
   respondToConfirmation(response: ConfirmationResponse): { accepted: boolean } {
     const pending = this.pendingConfirmation;
@@ -644,7 +926,7 @@ export class Agent {
       // Stale response — the prompt was already resolved or superseded.
       return { accepted: false };
     }
-    if (response.approved && response.approveRemainingInTask) {
+    if (response.approved && response.approveRemainingInTask && pending.allowApproveRemaining) {
       this.taskApproved = true;
     }
     publish(this.deps.bus, {
@@ -657,8 +939,8 @@ export class Agent {
     // Without this the machine stays in `awaiting_confirmation` for the rest of
     // the step, and the loop's later move to `verifying` is an illegal edge.
     if (response.approved && this.machine.state === 'awaiting_confirmation') {
-      this.machine.transition('executing');
-      this.deps.tasks.setStatus('executing');
+      this.machine.transition(pending.resumeState);
+      this.deps.tasks.setStatus(pending.resumeState);
     }
 
     pending.resolve(response.approved);
@@ -692,6 +974,7 @@ export class Agent {
   emergencyStop(): { stopped: boolean; cancelledTaskId?: string } {
     const task = this.deps.tasks.activeTask;
     this.stopped = true;
+    publish(this.deps.bus, { type: 'agent.pause.changed', stopped: true });
     try {
       this.deps.releaseInputControl?.();
     } catch (cause) {
@@ -717,11 +1000,21 @@ export class Agent {
 
   resume(): void {
     this.stopped = false;
+    publish(this.deps.bus, { type: 'agent.pause.changed', stopped: false });
     this.log.info('agent resumed after emergency stop');
   }
 
   get isStopped(): boolean {
     return this.stopped;
+  }
+
+  /** Forget private cross-task referents and unaccepted proposals. */
+  clearSessionContext(): void {
+    if (this.deps.tasks.hasActiveTask) {
+      throw new Error('SAMIX cannot clear session context while a task is running.');
+    }
+    this.context.clear();
+    this.taskApproved = false;
   }
 
   // -------------------------------------------------------------------------
@@ -799,7 +1092,9 @@ export class Agent {
     } catch (cause) {
       // Failing to phrase the answer must not fail work that already succeeded.
       if (this.token.cancelled) throw cause;
-      this.log.warn('could not write a summary; using the mechanical one', { error: String(cause) });
+      this.log.warn('could not write a summary; using the mechanical one', {
+        error: String(cause),
+      });
       return mechanical;
     }
   }
@@ -863,6 +1158,10 @@ export class Agent {
     const seen = observations(task.steps, 'succeeded');
 
     if (task.steps.length === 1) {
+      const systemInfo = systemInfoObservation(task.steps[0]!);
+      if (systemInfo) return `Done. ${systemInfo}.`;
+      const activeWindow = activeWindowObservation(task.steps[0]!);
+      if (activeWindow) return `Done. ${activeWindow}`;
       return seen.length === 1 ? `Done. ${seen[0]}` : `Done. ${task.steps[0]!.description}.`;
     }
     // Beyond a few observations this stops being a summary and becomes a log,
@@ -934,13 +1233,101 @@ function hedge(detail: string): string {
  * about the verification model, not something a user asked to hear.
  */
 function observations(steps: readonly TaskStep[], status: TaskStep['status']): string[] {
-  return steps
-    .filter((step) => step.status === status)
-    .filter((step) => step.verification?.status === 'verified' || status === 'succeeded_unverified')
-    .map((step) => step.verification?.detail?.trim())
-    .filter((detail): detail is string => Boolean(detail))
-    // Details are free text written by each verifier, so terminal punctuation
-    // cannot be assumed — without this they run together into one unreadable
-    // sentence.
-    .map((detail) => (/[.!?]$/.test(detail) ? detail : `${detail}.`));
+  return (
+    steps
+      .filter((step) => step.status === status)
+      .filter(
+        (step) => step.verification?.status === 'verified' || status === 'succeeded_unverified',
+      )
+      .map((step) => step.verification?.detail?.trim())
+      .filter((detail): detail is string => Boolean(detail))
+      // Details are free text written by each verifier, so terminal punctuation
+      // cannot be assumed — without this they run together into one unreadable
+      // sentence.
+      .map((detail) => (/[.!?]$/.test(detail) ? detail : `${detail}.`))
+  );
+}
+
+/**
+ * A read-only result is the observation. Without a model, retain the useful
+ * machine facts instead of reporting only the tool description. Keep this
+ * formatter deliberately narrow: it never surfaces the username or home path
+ * returned by `system.getInfo` unless a future task-specific formatter asks for
+ * them.
+ */
+function systemInfoObservation(step: TaskStep): string | undefined {
+  if (
+    step.tool !== 'system.getInfo' ||
+    step.status !== 'succeeded' ||
+    step.verification?.status !== 'not-applicable' ||
+    !step.result?.success
+  ) {
+    return undefined;
+  }
+
+  const data = asRecord(step.result.data);
+  if (!data) return undefined;
+
+  const facts: string[] = [];
+  const osInfo = asRecord(data['os']);
+  const platform = cleanText(osInfo?.['platform']);
+  const osName = platform
+    ? ({ darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[platform] ?? platform)
+    : undefined;
+  const version = cleanText(osInfo?.['version']) ?? cleanText(osInfo?.['release']);
+  const arch = cleanText(osInfo?.['arch']);
+  const osLabel = [osName, version, arch].filter(Boolean).join(' ');
+  if (osLabel) facts.push(`OS: ${osLabel}`);
+
+  const hardware = asRecord(data['hardware']);
+  const cpuModel = cleanText(hardware?.['cpuModel']);
+  const cpuCount = positiveInteger(hardware?.['cpuCount']);
+  if (cpuModel) {
+    const cores = cpuCount ? ` (${cpuCount} logical ${cpuCount === 1 ? 'core' : 'cores'})` : '';
+    facts.push(`CPU: ${cpuModel}${cores}`);
+  }
+
+  return facts.length > 0 ? facts.join('; ') : undefined;
+}
+
+/** Keep an active-window answer useful when no hosted model is configured. */
+function activeWindowObservation(step: TaskStep): string | undefined {
+  if (
+    step.tool !== 'screen.getActiveWindow' ||
+    step.status !== 'succeeded' ||
+    step.verification?.status !== 'not-applicable' ||
+    !step.result?.success
+  ) {
+    return undefined;
+  }
+
+  const data = asRecord(step.result.data);
+  if (!data) return undefined;
+  const app = cleanText(data['app']) ?? cleanText(data['processName']);
+  const title = cleanText(data['title']);
+  const label =
+    app && title && app.toLowerCase() !== title.toLowerCase()
+      ? `“${title}” in ${app}`
+      : (title ?? app);
+  if (!label) return undefined;
+
+  return data['behindAgentWindow'] === true
+    ? `${label} is the active user window behind SAMIX.`
+    : `${label} is the active window.`;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function cleanText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = value.trim().replace(/\s+/g, ' ');
+  return text ? text.slice(0, 180) : undefined;
+}
+
+function positiveInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }

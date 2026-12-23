@@ -47,7 +47,7 @@ export interface RouteRequest {
   readonly kind: TurnKind;
   /** The user's words. Only consulted for `plan`. */
   readonly instruction?: string;
-  /** Prior turns in this task. Any history at all implies a multi-step task. */
+  /** Number of earlier exchanges, used only when the wording refers to them. */
   readonly historyLength?: number;
 }
 
@@ -70,7 +70,14 @@ const COMPLEXITY_MARKERS: readonly RegExp[] = [
   /\b(for each|every|all of the|each of)\b/,
   /\b(if|unless|otherwise|in case|depending on|when it)\b/,
   /\b(compare|summari[sz]e|analy[sz]e|decide|figure out|work out|research)\b/,
-  /\b(and|also|plus)\b.*\b(send|copy|move|delete|open|create|write|email|message)\b/,
+  /\b(and|also|plus)\b.*\b(send|copy|move|delete|open|create|write|email|message|reply|respond|type|click|tap|select|fill|enter|press|search|find|organize|organise|sort|navigate|visit|go|screenshot|download|upload)\b/,
+];
+
+/** Explicit references that need the preceding user/agent exchange. */
+const CONTEXT_REFERENCES: readonly RegExp[] = [
+  /\b(it|this|that|these|those|them|there)\b/,
+  /\b(same|again|another|other|previous|last|above)\b/,
+  /\b(as before|like last time|what about|do that|and now)\b/,
 ];
 
 /** Verbs whose single-clause form is a one-tool task. */
@@ -152,10 +159,14 @@ export class ModelRouter {
 export interface InstructionVerdict {
   readonly simple: boolean;
   readonly reason: string;
+  /** True only when the current wording explicitly points to prior turns. */
+  readonly useConversationHistory: boolean;
 }
 
 /**
- * Decide whether an instruction is a single, self-contained action.
+ * Decide whether an instruction is a single, self-contained action and whether
+ * prior conversation is needed to understand it. Merely having prior turns does
+ * not make a new, explicit request complex.
  *
  * Exported for testing, because this heuristic is the whole of the routing
  * decision and it is the part most likely to need tuning against real usage.
@@ -163,37 +174,68 @@ export interface InstructionVerdict {
 export function classifyInstruction(instruction: string, historyLength = 0): InstructionVerdict {
   const text = instruction.toLowerCase().trim();
 
-  if (text === '') return { simple: false, reason: 'empty instruction; planner model' };
+  if (text === '') {
+    return {
+      simple: false,
+      reason: 'empty instruction; planner model',
+      useConversationHistory: false,
+    };
+  }
 
-  if (historyLength > 0) {
-    // A follow-up turn depends on context the fast model handles worse, and by
-    // then the task is already multi-step by definition.
-    return { simple: false, reason: 'continuing an existing task; planner model' };
+  const referencesConversation = CONTEXT_REFERENCES.some((pattern) => pattern.test(text));
+  if (referencesConversation) {
+    return {
+      simple: false,
+      reason:
+        historyLength > 0
+          ? 'instruction refers to prior context'
+          : 'context reference is ambiguous',
+      useConversationHistory: historyLength > 0,
+    };
   }
 
   const words = text.split(/\s+/).length;
-  if (words > SIMPLE_WORD_LIMIT) {
-    return { simple: false, reason: `instruction is ${words} words; planner model` };
-  }
+  if (words > SIMPLE_WORD_LIMIT)
+    return {
+      simple: false,
+      reason: `instruction is ${words} words; planner model`,
+      useConversationHistory: false,
+    };
 
   // More than one sentence is more than one request.
   if (/[.!?]\s+\S/.test(instruction.trim())) {
-    return { simple: false, reason: 'instruction has multiple sentences; planner model' };
+    return {
+      simple: false,
+      reason: 'instruction has multiple sentences; planner model',
+      useConversationHistory: false,
+    };
   }
 
   for (const marker of COMPLEXITY_MARKERS) {
     if (marker.test(text)) {
-      return { simple: false, reason: 'instruction chains or conditions actions; planner model' };
+      return {
+        simple: false,
+        reason: 'instruction chains or conditions actions; planner model',
+        useConversationHistory: false,
+      };
     }
   }
 
   for (const intent of SIMPLE_INTENTS) {
     if (intent.test(text)) {
-      return { simple: true, reason: 'single-clause instruction; fast model' };
+      return {
+        simple: true,
+        reason: 'single-clause instruction; fast model',
+        useConversationHistory: false,
+      };
     }
   }
 
   // Recognisably short, but not a shape we have positively identified. The
   // asymmetry in the header applies: pay the latency rather than the mistake.
-  return { simple: false, reason: 'instruction shape not recognised as simple; planner model' };
+  return {
+    simple: false,
+    reason: 'instruction shape not recognised as simple; planner model',
+    useConversationHistory: false,
+  };
 }

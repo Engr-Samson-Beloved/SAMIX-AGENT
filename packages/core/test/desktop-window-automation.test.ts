@@ -144,7 +144,9 @@ describe('sidecar-backed window automation', () => {
   };
 
   test('list maps the wire shape onto WindowInfo', async () => {
-    const uia = createSidecarWindowAutomation(fakeSidecar({ 'window.list': { windows: [raw] } }) as never);
+    const uia = createSidecarWindowAutomation(
+      fakeSidecar({ 'window.list': { windows: [raw] } }) as never,
+    );
     assert.deepEqual(await uia.list(), [
       {
         handle: 42,
@@ -160,7 +162,9 @@ describe('sidecar-backed window automation', () => {
 
   test('a window with an implausible handle is dropped, not surfaced', async () => {
     const uia = createSidecarWindowAutomation(
-      fakeSidecar({ 'window.list': { windows: [raw, { handle: 0 }, { handle: -3 }, null] } }) as never,
+      fakeSidecar({
+        'window.list': { windows: [raw, { handle: 0 }, { handle: -3 }, null] },
+      }) as never,
     );
     assert.equal((await uia.list()).length, 1);
   });
@@ -214,7 +218,9 @@ describe('sidecar-backed window automation', () => {
   });
 
   test('waitForClose gives up rather than hanging', async () => {
-    const uia = createSidecarWindowAutomation(fakeSidecar({ 'window.exists': { exists: true } }) as never);
+    const uia = createSidecarWindowAutomation(
+      fakeSidecar({ 'window.exists': { exists: true } }) as never,
+    );
     assert.equal(await uia.waitForClose(42, 500), false);
   });
 });
@@ -232,12 +238,15 @@ describe('falling back to PowerShell', () => {
     await uia.list();
     assert.deepEqual(fallback.used, [], 'PowerShell was not touched');
     assert.equal(uia.status().path, 'sidecar');
+    assert.equal(uia.status().available, true);
   });
 
   test('a sidecar failure is answered by PowerShell, not raised', async () => {
     const fallback = fakeFallback(windows);
     const uia = createResilientWindowAutomation({
-      sidecar: fakeSidecar({ 'window.list': () => new SidecarError('TIMEOUT', 'too slow') }) as never,
+      sidecar: fakeSidecar({
+        'window.list': () => new SidecarError('TIMEOUT', 'too slow'),
+      }) as never,
       fallback: fallback.automation,
       logger,
     });
@@ -248,6 +257,25 @@ describe('falling back to PowerShell', () => {
     assert.deepEqual(fallback.used, ['list']);
     assert.equal(uia.status().path, 'powershell');
     assert.equal(uia.status().everFellBack, true);
+    assert.equal(uia.status().available, true);
+  });
+
+  test('macOS callers do not fall back to the Windows implementation', async () => {
+    const fallback = fakeFallback(windows);
+    const uia = createResilientWindowAutomation({
+      sidecar: fakeSidecar({
+        'window.list': () =>
+          new SidecarError('UNSUPPORTED_PLATFORM', 'Accessibility permission required.', false),
+      }) as never,
+      fallback: fallback.automation,
+      fallbackOnFailure: false,
+      logger,
+    });
+
+    await assert.rejects(uia.list(), /Accessibility permission required/);
+    assert.deepEqual(fallback.used, []);
+    assert.equal(uia.status().path, 'sidecar');
+    assert.equal(uia.status().available, false);
   });
 
   test('a fallback is not latched — the sidecar is tried again next call', async () => {
@@ -270,10 +298,13 @@ describe('falling back to PowerShell', () => {
   });
 
   test('a degraded sidecar is not called at all', async () => {
-    const sidecar = fakeSidecar({ 'window.list': { windows: [] } }, {
-      usable: false,
-      detail: 'exited 3 times this session',
-    });
+    const sidecar = fakeSidecar(
+      { 'window.list': { windows: [] } },
+      {
+        usable: false,
+        detail: 'exited 3 times this session',
+      },
+    );
     const fallback = fakeFallback(windows);
     const uia = createResilientWindowAutomation({
       sidecar: sidecar as never,

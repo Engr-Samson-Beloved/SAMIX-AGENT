@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { closeSync, openSync } from 'node:fs';
+import { closeSync, openSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import type { AppRegistry, DiscoveredApp } from '../apps/app-registry.js';
@@ -55,7 +55,14 @@ import type { AppRegistry, DiscoveredApp } from '../apps/app-registry.js';
 export const DEFAULT_DEBUG_PORT = 9222;
 
 /** Browsers that speak the DevTools protocol. Firefox does not. */
-const CDP_CAPABLE: ReadonlySet<string> = new Set(['chrome', 'edge', 'brave', 'chromium', 'vivaldi', 'opera']);
+const CDP_CAPABLE: ReadonlySet<string> = new Set([
+  'chrome',
+  'edge',
+  'brave',
+  'chromium',
+  'vivaldi',
+  'opera',
+]);
 
 /** Where each known browser keeps its real user data. */
 const REAL_PROFILE_DIRS: Readonly<Record<string, string>> = {
@@ -80,7 +87,8 @@ export interface SessionStatus {
 export class BrowserSessionError extends Error {
   constructor(
     message: string,
-    readonly code: 'APP_NOT_FOUND' | 'NETWORK_ERROR' | 'TIMEOUT' | 'INTERNAL_ERROR' = 'INTERNAL_ERROR',
+    readonly code:
+      'APP_NOT_FOUND' | 'NETWORK_ERROR' | 'TIMEOUT' | 'INTERNAL_ERROR' = 'INTERNAL_ERROR',
   ) {
     super(message);
     this.name = 'BrowserSessionError';
@@ -305,7 +313,7 @@ export class BrowserSession {
     throw new BrowserSessionError(
       installed.length > 0
         ? `Automation needs a Chromium-based browser (Chrome, Edge or Brave). Only ` +
-          `${installed.map((app) => app.displayName).join(', ')} is installed, which cannot be driven this way.`
+            `${installed.map((app) => app.displayName).join(', ')} is installed, which cannot be driven this way.`
         : 'No web browser was found on this computer.',
       'APP_NOT_FOUND',
     );
@@ -411,6 +419,24 @@ export class BrowserSession {
     this.browser = undefined;
     this.context = undefined;
     this.current = undefined;
+  }
+
+  /** Remove the SAMIX-owned persistent profile without closing a user browser. */
+  async clearCachedProfile(): Promise<void> {
+    await this.connecting?.catch(() => undefined);
+    if (this.browser?.isConnected() && this.profile === 'samix') {
+      await this.close('browser');
+    }
+    if (this.ownProfileInUse()) {
+      throw new Error('The SAMIX browser profile is still open and could not be cleared.');
+    }
+    rmSync(this.options.profileDir, { recursive: true, force: true });
+    if (!this.browser?.isConnected()) {
+      this.context = undefined;
+      this.current = undefined;
+      this.profile = undefined;
+      this.browserName = undefined;
+    }
   }
 }
 

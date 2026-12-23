@@ -23,7 +23,7 @@ export type {
 export { HybridPlanner } from './agent/hybrid-planner.js';
 export { LlmPlanner } from './agent/llm-planner.js';
 export type { LlmPlannerDeps } from './agent/llm-planner.js';
-export { RuleBasedPlanner, toTaskSteps } from './agent/planner.js';
+export { RuleBasedPlanner, ensureLaunchedAppsFocused, toTaskSteps } from './agent/planner.js';
 export type {
   PlanRequest,
   PlanResult,
@@ -39,12 +39,16 @@ export {
   CONTROL_FUNCTIONS,
   PROPOSE_ACTION_DECLARATION,
   PROPOSE_ACTION_FUNCTION,
+  FreeModelProvider,
   GoogleProvider,
   LlmError,
   ModelRouter,
   assertEncodable,
   classifyInstruction,
   createProvider,
+  createConfiguredProvider,
+  providerHasCredentials,
+  providerSecretKey,
   decodeToolName,
   encodeToolName,
   toFunctionDeclarations,
@@ -52,6 +56,7 @@ export {
 } from './ai/index.js';
 export type {
   AttemptInfo,
+  SecretResolver,
   FinishReason,
   GeminiSchema,
   GoogleProviderOptions,
@@ -103,7 +108,12 @@ export type { SecretKey, SecretStore } from './security/secrets.js';
 
 export { ToolRegistry, ToolRegistrationError, createToolRegistry } from './tools/index.js';
 export { systemGetInfoTool, createAgentGetStatusTool } from './tools/index.js';
-export type { AgentStatusReport, StatusProvider, SystemInfo, ToolRegistryDeps } from './tools/index.js';
+export type {
+  AgentStatusReport,
+  StatusProvider,
+  SystemInfo,
+  ToolRegistryDeps,
+} from './tools/index.js';
 
 // Phase 4 — filesystem
 export {
@@ -117,11 +127,21 @@ export {
   createRenameTool,
   createSearchTool,
 } from './tools/filesystem/tools.js';
-export { formatBytes, guardPath, shorthandNames, toAbsolutePath } from './tools/filesystem/guard.js';
+export {
+  formatBytes,
+  guardPath,
+  shorthandNames,
+  toAbsolutePath,
+} from './tools/filesystem/guard.js';
 export type { GuardedPath, PathIntent } from './tools/filesystem/guard.js';
 
 // Phase 5 — applications and processes
-export { AppRegistry, discoverApps, isLaunchable, NEVER_LAUNCHABLE } from './tools/apps/app-registry.js';
+export {
+  AppRegistry,
+  discoverApps,
+  isLaunchable,
+  NEVER_LAUNCHABLE,
+} from './tools/apps/app-registry.js';
 export type { AppKind, DiscoveredApp } from './tools/apps/app-registry.js';
 export {
   createAppCloseTool,
@@ -139,7 +159,11 @@ export {
 export type { RunningProcess } from './tools/windows/processes.js';
 
 // Phase 6 — browser automation over the DevTools protocol
-export { BrowserSession, BrowserSessionError, DEFAULT_DEBUG_PORT } from './tools/browser/session.js';
+export {
+  BrowserSession,
+  BrowserSessionError,
+  DEFAULT_DEBUG_PORT,
+} from './tools/browser/session.js';
 export type { ProfileKind, SessionStatus } from './tools/browser/session.js';
 export {
   createBrowserClickTool,
@@ -224,7 +248,11 @@ export {
 export type { GitCommandResult } from './tools/git/tools.js';
 export { createProjectDetectTool, createProjectOpenTool } from './tools/project/tools.js';
 export type { ProjectInfo, ProjectKind, ProjectOpenResult } from './tools/project/tools.js';
-export { createCodeEditTool, createCodeReadTool, createCodeSearchTool } from './tools/code/tools.js';
+export {
+  createCodeEditTool,
+  createCodeReadTool,
+  createCodeSearchTool,
+} from './tools/code/tools.js';
 export type { CodeMatch } from './tools/code/tools.js';
 
 // Phase 12 — scheduling
@@ -240,9 +268,16 @@ export {
 } from './tools/scheduler/tools.js';
 
 export { RpcRouter } from './rpc/router.js';
-export type { RouterResult } from './rpc/router.js';
+export type { PhoneGatewayRpc, RouterResult } from './rpc/router.js';
 export { StdioTransport } from './transport/stdio.js';
 export { DevHttpTransport } from './transport/dev-http.js';
+export { PhoneGateway } from './transport/phone-gateway.js';
+export { VoiceService } from './voice/voice-service.js';
+export type {
+  PhoneDeviceSummary,
+  PhoneGatewayStatus,
+  PhonePairingCode,
+} from './transport/phone-gateway.js';
 
 export { createRuntime, RUNTIME_VERSION } from './runtime.js';
 export type { Runtime, RuntimeOptions } from './runtime.js';

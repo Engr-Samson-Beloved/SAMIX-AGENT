@@ -1,5 +1,6 @@
 import type { Dirent } from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 
 /**
@@ -36,6 +37,8 @@ export interface DiscoveredApp {
   readonly executablePath: string;
   /** `chrome.exe` — what `tasklist` reports, used for verification. */
   readonly imageName: string;
+  /** Exact executable identity where process names are not unique (macOS Electron apps). */
+  readonly processPath?: string;
   readonly kind: AppKind;
   /** Other things a user might say for this app. */
   readonly aliases: readonly string[];
@@ -264,7 +267,12 @@ async function isFile(candidate: string): Promise<boolean> {
 }
 
 export function isLaunchable(executablePath: string): boolean {
-  return !NEVER_LAUNCHABLE.has(path.basename(executablePath).toLowerCase());
+  // `path.basename` follows the host OS. Tests and release tooling can inspect
+  // Windows paths from macOS/Linux, where a backslash is otherwise treated as
+  // an ordinary character and `C:\\Windows\\System32\\cmd.exe` would slip past
+  // this security boundary. Splitting both separators is host-independent.
+  const imageName = executablePath.split(/[\\/]/).at(-1)?.toLowerCase() ?? '';
+  return !NEVER_LAUNCHABLE.has(imageName);
 }
 
 /**
@@ -275,6 +283,8 @@ export function isLaunchable(executablePath: string): boolean {
  * does not change during a single instruction.
  */
 export async function discoverApps(): Promise<DiscoveredApp[]> {
+  if (process.platform === 'darwin') return discoverMacApps();
+
   const found = new Map<string, DiscoveredApp>();
 
   // --- 1. curated table ------------------------------------------------------
@@ -315,6 +325,88 @@ export async function discoverApps(): Promise<DiscoveredApp[]> {
   });
 }
 
+const MAC_APP_ROOTS = ['/Applications', '/System/Applications'];
+
+const MAC_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  'google chrome': ['chrome', 'google chrome', 'google'],
+  'visual studio code': ['vscode', 'vs code', 'code'],
+  safari: ['safari browser'],
+  'app store': ['mac app store'],
+  'system settings': ['settings', 'preferences', 'system preferences'],
+};
+
+/** Discover ordinary macOS application bundles without accepting user paths. */
+async function discoverMacApps(): Promise<DiscoveredApp[]> {
+  const found = new Map<string, DiscoveredApp>();
+  const roots = [...MAC_APP_ROOTS, path.join(os.homedir(), 'Applications')];
+
+  for (const root of roots) {
+    let entries: Dirent[];
+    try {
+      entries = await fs.readdir(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.toLowerCase().endsWith('.app')) continue;
+      const bundlePath = path.join(root, entry.name);
+      const displayName = entry.name.slice(0, -4);
+      const executable = await macBundleExecutable(bundlePath, displayName);
+      if (!executable || !isLaunchable(executable)) continue;
+
+      const key = displayName.toLowerCase();
+      const id = key.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      if (found.has(id)) continue;
+      found.set(id, {
+        id,
+        displayName,
+        // Launching a bundle through `open -a` preserves normal LaunchServices
+        // behaviour and single-instance handoff. This path never comes from the
+        // planner; it is discovered under fixed application roots.
+        executablePath: bundlePath,
+        imageName: path.basename(executable),
+        processPath: executable,
+        kind: macKind(displayName),
+        aliases: MAC_ALIASES[key] ?? [],
+      });
+    }
+  }
+
+  return [...found.values()].sort((a, b) => {
+    const rank = Number(b.aliases.length > 0) - Number(a.aliases.length > 0);
+    return rank !== 0 ? rank : a.displayName.localeCompare(b.displayName);
+  });
+}
+
+async function macBundleExecutable(
+  bundlePath: string,
+  displayName: string,
+): Promise<string | undefined> {
+  const directory = path.join(bundlePath, 'Contents', 'MacOS');
+  let entries: Dirent[];
+  try {
+    entries = await fs.readdir(directory, { withFileTypes: true });
+  } catch {
+    return undefined;
+  }
+  const simplify = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const wanted = simplify(displayName);
+  const files = entries.filter((entry) => entry.isFile());
+  const selected = files.find((entry) => simplify(entry.name) === wanted) ?? files[0];
+  return selected ? path.join(directory, selected.name) : undefined;
+}
+
+function macKind(displayName: string): AppKind {
+  const name = displayName.toLowerCase();
+  if (/safari|chrome|firefox|brave|edge/.test(name)) return 'browser';
+  if (/code|xcode|textedit|sublime|cursor/.test(name)) return 'editor';
+  if (/word|excel|powerpoint|pages|numbers|keynote/.test(name)) return 'office';
+  if (/music|spotify|vlc|podcast|tv|quicktime/.test(name)) return 'media';
+  if (/mail|message|slack|teams|zoom|whatsapp|facetime/.test(name)) return 'communication';
+  return 'utility';
+}
+
 /**
  * Is this `.exe` the program a person would name, or one of its parts?
  *
@@ -344,7 +436,11 @@ function looksLikeMainExecutable(directory: string, fileName: string): boolean {
   return parent.includes(base) || base.includes(parent);
 }
 
-async function scan(directory: string, depth: number, into: Map<string, DiscoveredApp>): Promise<void> {
+async function scan(
+  directory: string,
+  depth: number,
+  into: Map<string, DiscoveredApp>,
+): Promise<void> {
   if (depth < 0) return;
 
   let entries: Dirent[];
@@ -405,7 +501,10 @@ export class AppRegistry {
   }
 
   async resolve(query: string): Promise<DiscoveredApp | undefined> {
-    const needle = query.trim().toLowerCase().replace(/\.exe$/, '');
+    const needle = query
+      .trim()
+      .toLowerCase()
+      .replace(/\.(?:exe|app)$/, '');
     if (needle === '') return undefined;
 
     const apps = await this.list();
@@ -414,7 +513,7 @@ export class AppRegistry {
       apps.find((app) => app.id === needle) ??
       apps.find((app) => app.displayName.toLowerCase() === needle) ??
       apps.find((app) => app.aliases.includes(needle)) ??
-      apps.find((app) => app.imageName.toLowerCase() === `${needle}.exe`) ??
+      apps.find((app) => app.imageName.toLowerCase().replace(/\.exe$/, '') === needle) ??
       apps.find((app) => app.displayName.toLowerCase().includes(needle)) ??
       apps.find((app) => app.aliases.some((alias) => alias.includes(needle)))
     );

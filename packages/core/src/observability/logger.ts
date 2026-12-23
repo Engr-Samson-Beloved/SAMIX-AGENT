@@ -100,6 +100,41 @@ export class LoggerService {
     this.stream = undefined;
   }
 
+  /** Clear the live ring buffer, current log file and every rotated copy. */
+  async clearHistory(): Promise<number> {
+    const { logFile, maxFiles } = this.options;
+    const stream = this.stream;
+    this.stream = undefined;
+    if (stream && !stream.destroyed && !stream.writableFinished) {
+      const finished = new Promise<void>((resolve, reject) => {
+        stream.once('finish', resolve);
+        stream.once('error', reject);
+      });
+      stream.end();
+      try {
+        await finished;
+      } catch (cause) {
+        if (!this.closed) this.openStream();
+        throw cause;
+      }
+    }
+
+    this.ring.clear();
+    let removed = 0;
+    try {
+      for (let index = 0; index <= maxFiles; index += 1) {
+        const file = index === 0 ? logFile : `${logFile}.${index}`;
+        if (!fs.existsSync(file)) continue;
+        fs.rmSync(file, { force: true });
+        removed += 1;
+      }
+    } finally {
+      this.bytesWritten = 0;
+      if (!this.closed) this.openStream();
+    }
+    return removed;
+  }
+
   // -------------------------------------------------------------------------
   // Internals
   // -------------------------------------------------------------------------
@@ -169,7 +204,8 @@ export class LoggerService {
       this.bytesWritten = fs.existsSync(this.options.logFile)
         ? fs.statSync(this.options.logFile).size
         : 0;
-      this.stream = fs.createWriteStream(this.options.logFile, { flags: 'a' });
+      if (fs.existsSync(this.options.logFile)) fs.chmodSync(this.options.logFile, 0o600);
+      this.stream = fs.createWriteStream(this.options.logFile, { flags: 'a', mode: 0o600 });
       this.stream.on('error', (error) => {
         // Disk full, permissions, antivirus lock. Degrade to stderr rather than
         // taking the agent down: losing logs is bad, crashing mid-task is worse.

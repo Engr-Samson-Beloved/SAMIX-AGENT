@@ -46,6 +46,17 @@ describe('redact', () => {
     assert.equal(out['message'], '[18 chars withheld]');
   });
 
+  it('withholds text and values typed into desktop controls', () => {
+    const out = redact({
+      tool: 'desktop.setValue',
+      text: 'private form text',
+      value: 'private',
+    }) as Record<string, unknown>;
+    assert.equal(out['tool'], 'desktop.setValue');
+    assert.equal(out['text'], '[17 chars withheld]');
+    assert.equal(out['value'], '[7 chars withheld]');
+  });
+
   it('survives circular references instead of throwing', () => {
     const cyclic: Record<string, unknown> = { name: 'root' };
     cyclic['self'] = cyclic;

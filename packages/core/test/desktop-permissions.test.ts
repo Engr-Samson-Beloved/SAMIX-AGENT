@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
   DesktopContext,
+  createDesktopPressKeyTool,
   PermissionEngine,
   dangerousWordIn,
   type PermissionQuery,
@@ -335,5 +336,59 @@ describe('DesktopContext answers describeTarget synchronously', () => {
     const context = new DesktopContext();
     context.remember(snapshot);
     assert.equal(context.describe(undefined, 1).elementName, 'Send to all');
+  });
+
+  test('Enter in a remembered WhatsApp window always confirms, even after task approval', () => {
+    const context = new DesktopContext();
+    context.remember({
+      ...snapshot,
+      window: { ...snapshot.window, title: 'WhatsApp - Alex', processName: 'WhatsApp' },
+      elements: [
+        {
+          ...snapshot.elements[0]!,
+          name: 'Type a message',
+          role: 'TextField',
+          patterns: ['value'],
+        },
+      ],
+    });
+    const tool = createDesktopPressKeyTool({} as never, context);
+    const target = tool.describeTarget?.({ keys: 'Enter' });
+    assert.match(target?.elementName ?? '', /send or submit a message/i);
+
+    for (const mode of ['controlled', 'autonomous', 'developer'] as const) {
+      const decision = engine.evaluate({
+        tool,
+        mode,
+        automation: { alwaysConfirm: [] },
+        taskApproved: true,
+        security: { trustedApplications: ['WhatsApp'] },
+        target,
+      });
+      assert.equal(decision.effect, 'confirm', mode);
+      assert.equal(decision.rule, 'floor:dangerous-element', mode);
+    }
+  });
+
+  test('Shift+Enter remains a line-break in a messaging window', () => {
+    const context = new DesktopContext();
+    context.remember({
+      ...snapshot,
+      window: { ...snapshot.window, title: 'WhatsApp - Alex', processName: 'WhatsApp' },
+    });
+    const tool = createDesktopPressKeyTool({} as never, context);
+    const target = tool.describeTarget?.({ keys: 'Shift+Enter' });
+
+    assert.equal(target?.elementName, undefined);
+    assert.equal(
+      engine.evaluate({
+        tool,
+        mode: 'controlled',
+        automation: { alwaysConfirm: [] },
+        security: { trustedApplications: ['WhatsApp'] },
+        target,
+      }).effect,
+      'allow',
+    );
   });
 });

@@ -1,9 +1,5 @@
 import type { ToolLogger } from '@samix/shared';
-import {
-  isValidHandle,
-  type ActiveWindow,
-  type WindowInfo,
-} from '../windows/ui-automation.js';
+import { isValidHandle, type ActiveWindow, type WindowInfo } from '../windows/ui-automation.js';
 import type { WindowAutomation } from '../windows/tools.js';
 import type { DesktopSidecar } from './sidecar.js';
 
@@ -50,6 +46,8 @@ export type WindowPath = 'sidecar' | 'powershell';
 export interface WindowAutomationStatus {
   /** Which implementation served the most recent call. */
   readonly path: WindowPath;
+  /** Whether the latest implementation can currently serve window calls. */
+  readonly available: boolean;
   /** True once a sidecar call has fallen back at least once this session. */
   readonly everFellBack: boolean;
   readonly detail: string;
@@ -66,6 +64,8 @@ export interface ResilientOptions {
   readonly logger: ToolLogger;
   /** Per-call budget for the sidecar before it is abandoned for PowerShell. */
   readonly timeoutMs?: number;
+  /** Disable the Windows fallback on macOS, where it cannot safely serve a call. */
+  readonly fallbackOnFailure?: boolean;
   /**
    * Called when the serving implementation changes, so `/status` can say which
    * path window management is actually on.
@@ -153,12 +153,16 @@ export function createSidecarWindowAutomation(
     },
 
     async focus(handle: number): Promise<{ focused: boolean; active: WindowInfo | undefined }> {
-      const result = await call<{ focused?: boolean; active?: unknown }>('window.focus', { handle });
+      const result = await call<{ focused?: boolean; active?: unknown }>('window.focus', {
+        handle,
+      });
       return { focused: result.focused === true, active: toWindow(result.active) };
     },
 
     async close(handle: number): Promise<{ requested: boolean; reason?: string }> {
-      const result = await call<{ requested?: boolean; reason?: string }>('window.close', { handle });
+      const result = await call<{ requested?: boolean; reason?: string }>('window.close', {
+        handle,
+      });
       return {
         requested: result.requested === true,
         ...(result.reason ? { reason: result.reason } : {}),
@@ -192,33 +196,38 @@ export function createResilientWindowAutomation(
   const fast = createSidecarWindowAutomation(sidecar, options.timeoutMs ?? 8_000);
 
   let path: WindowPath = 'sidecar';
+  let available = false;
   let everFellBack = false;
   let detail = 'not used yet';
   let announced = '';
 
-  const status = (): WindowAutomationStatus => ({ path, everFellBack, detail });
+  const status = (): WindowAutomationStatus => ({ path, available, everFellBack, detail });
 
   function announce(): void {
-    const summary = `${path}:${detail}`;
+    const summary = `${path}:${available}:${detail}`;
     if (summary === announced) return;
     announced = summary;
     options.onPathChange?.(status());
   }
 
-  async function via<T>(
-    op: string,
-    quick: () => Promise<T>,
-    slow: () => Promise<T>,
-  ): Promise<T> {
+  async function via<T>(op: string, quick: () => Promise<T>, slow: () => Promise<T>): Promise<T> {
     if (sidecar.isUsable()) {
       try {
         const value = await quick();
         path = 'sidecar';
+        available = true;
         detail = sidecar.status().detail;
         announce();
         return value;
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause);
+        if (options.fallbackOnFailure === false) {
+          path = 'sidecar';
+          available = false;
+          detail = message;
+          announce();
+          throw cause;
+        }
         // Logged at warn the first time and debug afterwards: a sidecar that is
         // genuinely absent would otherwise write a warning for every window
         // query for the rest of the session.
@@ -228,20 +237,54 @@ export function createResilientWindowAutomation(
         detail = `PowerShell — the sidecar failed: ${message}`;
       }
     } else {
+      if (options.fallbackOnFailure === false) {
+        path = 'sidecar';
+        available = false;
+        detail = sidecar.status().detail;
+        announce();
+        throw new Error(detail);
+      }
       detail = `PowerShell — ${sidecar.status().detail}`;
     }
     path = 'powershell';
     announce();
-    return slow();
+    const value = await slow();
+    available = true;
+    announce();
+    return value;
   }
 
   return {
-    list: () => via('window.list', () => fast.list(), () => fallback.list()),
-    active: () => via('window.active', () => fast.active(), () => fallback.active()),
-    focus: (handle) => via('window.focus', () => fast.focus(handle), () => fallback.focus(handle)),
-    close: (handle) => via('window.close', () => fast.close(handle), () => fallback.close(handle)),
+    list: () =>
+      via(
+        'window.list',
+        () => fast.list(),
+        () => fallback.list(),
+      ),
+    active: () =>
+      via(
+        'window.active',
+        () => fast.active(),
+        () => fallback.active(),
+      ),
+    focus: (handle) =>
+      via(
+        'window.focus',
+        () => fast.focus(handle),
+        () => fallback.focus(handle),
+      ),
+    close: (handle) =>
+      via(
+        'window.close',
+        () => fast.close(handle),
+        () => fallback.close(handle),
+      ),
     waitForClose: (handle) =>
-      via('window.exists', () => fast.waitForClose(handle), () => fallback.waitForClose(handle)),
+      via(
+        'window.exists',
+        () => fast.waitForClose(handle),
+        () => fallback.waitForClose(handle),
+      ),
     status,
   };
 }

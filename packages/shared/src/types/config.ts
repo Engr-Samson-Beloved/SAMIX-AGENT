@@ -29,8 +29,17 @@ function sectionDefault<T extends z.ZodObject<z.ZodRawShape>>(schema: T): z.ZodD
  * IPC layer and the on-disk file all derive from it.
  */
 
-export const LlmProviderSchema = z.enum(['google', 'anthropic', 'openai', 'local']);
+export const LlmProviderSchema = z.enum(['google', 'freemodel', 'anthropic', 'openai', 'local']);
 export type LlmProvider = z.infer<typeof LlmProviderSchema>;
+
+export const LlmTestResultSchema = z.object({
+  ok: z.boolean(),
+  provider: LlmProviderSchema,
+  model: z.string(),
+  message: z.string(),
+  durationMs: z.number().int().nonnegative(),
+});
+export type LlmTestResult = z.infer<typeof LlmTestResultSchema>;
 
 export const LlmConfigSchema = z.object({
   /**
@@ -111,7 +120,11 @@ export const DesktopAutomationConfigSchema = z.object({
    * the mouse should not outlive the reason it was started. Restarting costs
    * roughly 400ms, measured.
    */
-  idleShutdownMs: z.number().int().positive().default(5 * 60_000),
+  idleShutdownMs: z
+    .number()
+    .int()
+    .positive()
+    .default(5 * 60_000),
   /** Deepest level a tree walk will descend. Depth is where cost compounds. */
   maxDepth: z.number().int().positive().max(64).default(12),
   /** Hard ceiling on elements returned. Also the token budget for a snapshot. */
@@ -230,9 +243,7 @@ export const SecurityConfigSchema = z.object({
    * manager and a text editor. Note that trust does not disable the floors: a
    * button reading "Delete" still asks, inside Explorer as anywhere else.
    */
-  trustedApplications: z
-    .array(z.string())
-    .default(['Code', 'chrome', 'explorer', 'notepad']),
+  trustedApplications: z.array(z.string()).default(['Code', 'chrome', 'explorer', 'notepad']),
   /**
    * Spec §39. Denied outright; deny always beats trust. Tokens are matched
    * case-insensitively against the normalised absolute path.

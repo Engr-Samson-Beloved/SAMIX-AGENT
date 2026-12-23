@@ -11,7 +11,7 @@ import {
 import { pythonCandidates, sidecarArgs, sidecarRoot, type PythonSource } from './python.js';
 
 /**
- * Client for the Python desktop sidecar (Phase 7 §2, §3).
+ * Client for a native desktop provider (Phase 7 §2, §3).
  *
  * ## Lazy, and mortal
  *
@@ -34,11 +34,10 @@ import { pythonCandidates, sidecarArgs, sidecarRoot, type PythonSource } from '.
  *
  * ## Degradation is the designed outcome, not the error path
  *
- * Python may be missing. The dependencies may not be installed. COM may refuse.
- * None of those is allowed to stop the agent starting or to break window
- * management: after `maxRespawns` failures this object goes `degraded` and stays
- * there, every call fails fast with a non-recoverable error, and the caller
- * falls back to the PowerShell implementation and says so in `/status`.
+ * A Windows Python dependency may be missing or COM may refuse; macOS may have
+ * denied Accessibility. None of those stops agent startup. Windows window
+ * calls can fall back to PowerShell; Mac calls report the native permission or
+ * provider failure directly and never try the Windows implementation.
  */
 
 export type SidecarState = 'stopped' | 'starting' | 'ready' | 'degraded';
@@ -50,7 +49,7 @@ export interface SidecarStatus {
   readonly handshake: Handshake | undefined;
   /** Unexpected exits recovered from. At the ceiling, the state is `degraded`. */
   readonly respawns: number;
-  readonly source: PythonSource | undefined;
+  readonly source: PythonSource | 'macos-accessibility' | undefined;
 }
 
 export interface DesktopSidecarOptions {
@@ -66,6 +65,10 @@ export interface DesktopSidecarOptions {
   /** Injected in tests so no Python is required to exercise the protocol. */
   readonly spawnFn?: typeof spawn;
   readonly maxRespawns?: number;
+  /** Platform override for protocol tests. */
+  readonly platform?: NodeJS.Platform;
+  /** Packaged native Accessibility helper path on macOS. */
+  readonly macProviderPath?: string;
 }
 
 interface Pending {
@@ -84,6 +87,7 @@ const HANDSHAKE_TIMEOUT_MS = 10_000;
 export class DesktopSidecar {
   private readonly options: DesktopSidecarOptions;
   private readonly maxRespawns: number;
+  private readonly platform: NodeJS.Platform;
   private child: ChildProcess | undefined;
   private readonly pending = new Map<string, Pending>();
   private queue: Promise<unknown> = Promise.resolve();
@@ -95,13 +99,14 @@ export class DesktopSidecar {
   private state: SidecarState = 'stopped';
   private detail = 'not started';
   private handshake: Handshake | undefined;
-  private source: PythonSource | undefined;
+  private source: PythonSource | 'macos-accessibility' | undefined;
   private respawns = 0;
   private disposed = false;
 
   constructor(options: DesktopSidecarOptions) {
     this.options = options;
     this.maxRespawns = options.maxRespawns ?? DEFAULT_MAX_RESPAWNS;
+    this.platform = options.platform ?? (options.spawnFn ? 'win32' : process.platform);
   }
 
   status(): SidecarStatus {
@@ -117,6 +122,16 @@ export class DesktopSidecar {
   /** True when richer desktop tools can be offered at all. */
   isUsable(): boolean {
     return !this.disposed && this.state !== 'degraded';
+  }
+
+  /** Windows and the native Mac helper support accessible semantic controls. */
+  supportsElementActions(): boolean {
+    return this.platform === 'win32' || this.platform === 'darwin';
+  }
+
+  /** Windows and the native Mac helper support interruptible synthetic input. */
+  supportsSyntheticInput(): boolean {
+    return this.platform === 'win32' || this.platform === 'darwin';
   }
 
   // --- calling ------------------------------------------------------------
@@ -236,8 +251,10 @@ export class DesktopSidecar {
   }
 
   private async start(): Promise<void> {
-    if (process.platform !== 'win32') {
-      this.degrade('Desktop control is implemented for Windows only.');
+    // An injected process is a protocol test double unless a test explicitly
+    // supplies a platform. Production selects the native provider for each OS.
+    if (this.platform !== 'win32' && this.platform !== 'darwin') {
+      this.degrade('Desktop control is implemented for Windows and macOS only.');
       throw new SidecarError('UNSUPPORTED_PLATFORM', this.detail, false);
     }
     const config = this.options.config();
@@ -247,6 +264,36 @@ export class DesktopSidecar {
     }
 
     this.state = 'starting';
+    if (this.platform === 'darwin') {
+      const command = this.options.macProviderPath ?? process.env['SAMIX_MAC_AX_PROVIDER'];
+      if (!command) {
+        this.degrade(
+          'The bundled macOS Accessibility provider is missing. Reinstall or rebuild SAMIX Agent.',
+        );
+        throw new SidecarError('UNSUPPORTED_PLATFORM', this.detail, false);
+      }
+      try {
+        const handshake = await this.spawnAndHandshake(command, []);
+        this.handshake = handshake;
+        this.source = 'macos-accessibility';
+        if (!handshake.uia) {
+          this.degrade(handshake.uiaDetail);
+          throw new SidecarError('UNSUPPORTED_PLATFORM', this.detail, false);
+        }
+        this.state = 'ready';
+        this.detail = `macOS Accessibility (${handshake.architecture})`;
+        this.options.logger.info('macOS Accessibility provider ready', {
+          architecture: handshake.architecture,
+          providerPid: handshake.pid,
+        });
+        return;
+      } catch (cause) {
+        this.killChild();
+        if (this.status().state !== 'degraded') this.degrade(describe(cause));
+        throw cause;
+      }
+    }
+
     const candidates = pythonCandidates(config.pythonPath);
     const failures: string[] = [];
 
@@ -322,7 +369,11 @@ export class DesktopSidecar {
     return this.send('ping', {}, HANDSHAKE_TIMEOUT_MS).then((data) => {
       const parsed = HandshakeSchema.safeParse(data);
       if (!parsed.success) {
-        throw new SidecarError('INTERNAL_ERROR', 'The desktop sidecar sent a malformed handshake.', false);
+        throw new SidecarError(
+          'INTERNAL_ERROR',
+          'The desktop sidecar sent a malformed handshake.',
+          false,
+        );
       }
       if (parsed.data.protocolVersion !== SIDECAR_PROTOCOL_VERSION) {
         // A version mismatch means a stale sidecar left over from an older
@@ -425,7 +476,9 @@ export class DesktopSidecar {
   private send(op: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
     const child = this.child;
     if (!child?.stdin?.writable) {
-      return Promise.reject(new SidecarError('INTERNAL_ERROR', 'The desktop sidecar is not running.'));
+      return Promise.reject(
+        new SidecarError('INTERNAL_ERROR', 'The desktop sidecar is not running.'),
+      );
     }
     const id = String(this.nextId++);
 
@@ -442,7 +495,9 @@ export class DesktopSidecar {
           new SidecarError('TIMEOUT', `"${op}" did not answer within ${timeoutMs}ms.`),
         );
       }, timeoutMs);
-      entry.timer.unref?.();
+      // This timer settles the Promise returned to a live tool call. It is not
+      // background housekeeping and must keep an otherwise-idle process alive;
+      // unref'ing it can abandon the call forever before TIMEOUT is reported.
       this.pending.set(id, entry);
 
       child.stdin?.write(`${JSON.stringify({ id, op, params })}\n`, (error) => {
@@ -450,7 +505,10 @@ export class DesktopSidecar {
           this.settle(
             id,
             entry,
-            new SidecarError('INTERNAL_ERROR', `Could not reach the desktop sidecar: ${error.message}`),
+            new SidecarError(
+              'INTERNAL_ERROR',
+              `Could not reach the desktop sidecar: ${error.message}`,
+            ),
           );
         }
       });
@@ -498,7 +556,8 @@ export class DesktopSidecar {
         child.kill();
         resolve();
       }, 2_000);
-      timer.unref?.();
+      // `dispose()` awaits this backstop. Keep it referenced so shutdown always
+      // settles even when the child never emits `exit`.
       child.once('exit', () => {
         clearTimeout(timer);
         resolve();

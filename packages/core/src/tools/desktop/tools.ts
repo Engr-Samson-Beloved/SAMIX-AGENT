@@ -370,7 +370,10 @@ export function createDesktopInvokeTool(
           `Pressed ${what}. Nothing about the window changed, so I cannot confirm it did anything.`,
         );
       } catch (cause) {
-        return verification('unverified', `Pressed ${what}, but could not re-read the window: ${String(cause)}`);
+        return verification(
+          'unverified',
+          `Pressed ${what}, but could not re-read the window: ${String(cause)}`,
+        );
       }
     },
   };
@@ -496,8 +499,14 @@ const ClickElementInput = z
 
 const ClickPointInput = z
   .object({
-    x: z.number().int().describe('Physical-pixel X coordinate on the screen.'),
-    y: z.number().int().describe('Physical-pixel Y coordinate on the screen.'),
+    x: z
+      .number()
+      .int()
+      .describe('X coordinate on the screen (pixels on Windows, points on macOS).'),
+    y: z
+      .number()
+      .int()
+      .describe('Y coordinate on the screen (pixels on Windows, points on macOS).'),
     button: z.enum(['left', 'right', 'middle']).optional(),
     doubleClick: z.boolean().optional(),
   })
@@ -562,7 +571,11 @@ export function createDesktopClickTool(
       if (isElementClick(input)) {
         const element = context.window(input.handle)?.elements.get(input.ref);
         const where = context.window(input.handle)?.title;
-        const name = element ? (element.name === '' ? `an unnamed ${element.role}` : `"${element.name}"`) : 'a control';
+        const name = element
+          ? element.name === ''
+            ? `an unnamed ${element.role}`
+            : `"${element.name}"`
+          : 'a control';
         return `Click ${name}${where ? ` in ${where}` : ''}.`;
       }
       return `Click the screen at (${input.x}, ${input.y}).`;
@@ -596,7 +609,10 @@ export function createDesktopClickTool(
       if (!isElementClick(input)) {
         const { newWindows, point } = result.data as ClickPointResult;
         if (newWindows.length > 0) {
-          return verification('verified', `Clicking (${point[0]}, ${point[1]}) opened a new window.`);
+          return verification(
+            'verified',
+            `Clicking (${point[0]}, ${point[1]}) opened a new window.`,
+          );
         }
         return verification(
           'unverified',
@@ -626,7 +642,10 @@ export function createDesktopClickTool(
           `Clicked ${what}. Nothing about the window changed, so I cannot confirm it did anything.`,
         );
       } catch (cause) {
-        return verification('unverified', `Clicked ${what}, but could not re-read the window: ${String(cause)}`);
+        return verification(
+          'unverified',
+          `Clicked ${what}, but could not re-read the window: ${String(cause)}`,
+        );
       }
     },
   };
@@ -648,7 +667,11 @@ const TypeInput = z
         'Element to click into first, from a recent listing. Omit to type into whatever already ' +
           'has keyboard focus.',
       ),
-    tree: z.string().min(1).optional().describe('Required together with ref, from the same listing.'),
+    tree: z
+      .string()
+      .min(1)
+      .optional()
+      .describe('Required together with ref, from the same listing.'),
     text: z.string().describe('The text to type, one keystroke at a time.'),
   })
   .strict()
@@ -671,7 +694,8 @@ const TypeFocusedResultSchema = z.object({
   sent: z.number().int(),
   cancelled: z.boolean(),
 });
-export type TypeResult = z.infer<typeof TypeElementResultSchema> | z.infer<typeof TypeFocusedResultSchema>;
+export type TypeResult =
+  z.infer<typeof TypeElementResultSchema> | z.infer<typeof TypeFocusedResultSchema>;
 
 export function createDesktopTypeTool(
   sidecar: DesktopSidecar,
@@ -782,17 +806,26 @@ export function createDesktopPressKeyTool(
     consumesActionBudget: true,
 
     // No ref to name — a key press has no element of its own — but the most
-    // recently remembered window is still the best available answer to "which
-    // application", and `describe()` already treats a total miss as `{}`,
-    // which the engine reads as the least trusted case. Without this, `target`
-    // would be `undefined` rather than `{}`, and the app-trust axis would skip
-    // this tool entirely instead of falling back to that safe default.
-    describeTarget(): ActionTarget {
-      return context.describe(undefined, undefined);
+    // recently remembered window is still the best answer to "which
+    // application". Enter/Return in a messaging UI also acts like Send, even
+    // when the UI does not expose a Send button or the model calls it a key
+    // press. Label that target so the hard danger floor still requires approval.
+    describeTarget(input): ActionTarget {
+      const target = context.describe(undefined, undefined);
+      const app = messageSubmitRisk(context, input.keys);
+      return app
+        ? {
+            ...target,
+            elementName: `Enter/Return may send or submit a message in ${app}`,
+          }
+        : target;
     },
 
     describeEffect(input): string {
-      return `Press ${input.keys}.`;
+      const app = messageSubmitRisk(context, input.keys);
+      return app
+        ? `Press ${input.keys} in ${app}; this may send a message.`
+        : `Press ${input.keys}.`;
     },
 
     async execute(input): Promise<ToolResult<PressKeyResult>> {
@@ -812,4 +845,25 @@ export function createDesktopPressKeyTool(
       );
     },
   };
+}
+
+const MESSAGING_APP =
+  /\b(whatsapp|telegram|signal|messages|imessage|discord|slack|teams|skype|messenger|wechat|gmail|outlook|thunderbird|mail)\b/i;
+const MESSAGE_CONTROL = /\b(message|chat|conversation|recipient|send|reply)\b/i;
+
+/** A submit chord can send the message currently in a chat composer. */
+function messageSubmitRisk(context: DesktopContext, chord: string): string | undefined {
+  const parts = chord.split('+').map((part) => part.trim().toLowerCase());
+  if (!parts.some((part) => part === 'enter' || part === 'return') || parts.includes('shift')) {
+    return undefined;
+  }
+
+  const window = context.latest();
+  if (!window) return undefined;
+  const messagingApp = MESSAGING_APP.test(`${window.processName} ${window.title}`);
+  const hasMessageControl = [...window.elements.values()].some((element) =>
+    MESSAGE_CONTROL.test(element.name),
+  );
+  if (!messagingApp && !hasMessageControl) return undefined;
+  return window.processName || window.title || 'the messaging window';
 }

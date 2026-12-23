@@ -1,9 +1,10 @@
 # SAMIX AGENT — Local Autonomous Computer Agent
+
 ## Comprehensive Engineering Specification for Claude Code
 
 > **Project type:** Local-first autonomous desktop AI agent
 >
-> **Primary platform:** Windows 10/11
+> **Supported platforms:** macOS and Windows 10/11
 >
 > **Primary developer environment:** Windows laptop
 >
@@ -11,15 +12,20 @@
 >
 > **Implementation assistant:** Claude Code
 >
-> **Core idea:** A single local application that launches, immediately enters voice-listening mode, understands natural-language commands, plans the required actions, controls the computer, executes operations, verifies results, and reports completion.
+> **Core idea:** A single local application that launches, immediately enters
+> voice-listening mode, understands natural-language commands, plans the
+> required actions, controls the computer, executes operations, verifies
+> results, and reports completion.
 
 ---
 
 # 1. PRODUCT VISION
 
-Build a local AI computer agent that makes the user's Windows computer feel almost limitless.
+Build a local AI computer agent that makes the user's computer feel almost
+limitless.
 
-The user should be able to launch one executable/application and immediately speak naturally:
+The user should be able to launch one executable/application and immediately
+speak naturally:
 
 - "Open Chrome."
 - "Go to my Downloads folder."
@@ -37,9 +43,11 @@ The user should be able to launch one executable/application and immediately spe
 - "Move these files into the project folder."
 - "Take a screenshot and show me what is wrong."
 
-The agent must not behave like a chatbot that merely describes what the user should do.
+The agent must not behave like a chatbot that merely describes what the user
+should do.
 
-It must behave like an **operator** that can actually perform actions on the local computer.
+It must behave like an **operator** that can actually perform actions on the
+local computer.
 
 The central loop is:
 
@@ -260,7 +268,8 @@ Use only where it provides a clear advantage:
 - pywinauto / Windows UI Automation helpers
 - Specialized ML models
 
-Prefer calling Python services through a controlled local interface rather than mixing Python throughout the entire application.
+Prefer calling Python services through a controlled local interface rather than
+mixing Python throughout the entire application.
 
 ---
 
@@ -348,7 +357,8 @@ Example conceptual tool call:
 
 The runtime executes the tool and sends the result back to the model.
 
-Never allow the model to directly execute arbitrary native commands without passing through the tool permission layer.
+Never allow the model to directly execute arbitrary native commands without
+passing through the tool permission layer.
 
 ---
 
@@ -706,7 +716,8 @@ keyboard.keyUp
 
 These tools must have strict safety boundaries.
 
-Do not allow the model to generate arbitrary low-level mouse/keyboard loops without limits.
+Do not allow the model to generate arbitrary low-level mouse/keyboard loops
+without limits.
 
 Include:
 
@@ -952,7 +963,8 @@ tool to the LLM.
 
 # 23. DEVELOPER MODE
 
-Because this agent is intended for a programmer, create a special developer capability.
+Because this agent is intended for a programmer, create a special developer
+capability.
 
 Examples:
 
@@ -1063,7 +1075,8 @@ conversation_sessions
 
 Do not use a cloud database for core local memory.
 
-The computer agent should work even without a remote backend except where an external AI API is required.
+The computer agent should work even without a remote backend except where an
+external AI API is required.
 
 ---
 
@@ -1557,7 +1570,8 @@ SQLite plaintext
 source code
 ```
 
-`.env` may be used during development but should not be the production secret mechanism.
+`.env` may be used during development but should not be the production secret
+mechanism.
 
 ---
 
@@ -1986,7 +2000,8 @@ Support compound commands.
 
 Example:
 
-> "Open my Downloads folder, find the latest PDF, rename it to invoice.pdf and move it to my Documents folder."
+> "Open my Downloads folder, find the latest PDF, rename it to invoice.pdf and
+> move it to my Documents folder."
 
 The planner should break this into:
 
@@ -2638,7 +2653,8 @@ offline mode
 
 # 71. FIRST DEMONSTRATION TARGET
 
-Before adding advanced features, the project must demonstrate this exact workflow:
+Before adding advanced features, the project must demonstrate this exact
+workflow:
 
 ```text
 User launches SAMIX Agent.
@@ -2753,22 +2769,22 @@ Example:
 
 ```typescript
 type AgentState =
-  | "idle"
-  | "listening"
-  | "thinking"
-  | "planning"
-  | "executing"
-  | "verifying"
-  | "waiting_confirmation"
-  | "completed"
-  | "failed"
-  | "cancelled";
+  | 'idle'
+  | 'listening'
+  | 'thinking'
+  | 'planning'
+  | 'executing'
+  | 'verifying'
+  | 'waiting_confirmation'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
 ```
 
 Avoid:
 
 ```typescript
-any
+any;
 ```
 
 unless genuinely unavoidable.
@@ -2822,7 +2838,7 @@ The UI should never freeze while the agent is working.
 Conceptually:
 
 ```typescript
-while (task.status !== "completed") {
+while (task.status !== 'completed') {
   const context = await buildContext(task);
 
   const decision = await agent.plan(context);
@@ -2993,7 +3009,8 @@ Use only relevant state.
 
 # 82. PRIVACY PRINCIPLE
 
-The agent should not continuously send the user's entire screen, files, microphone audio, or private data to the cloud.
+The agent should not continuously send the user's entire screen, files,
+microphone audio, or private data to the cloud.
 
 Use minimal necessary context.
 
@@ -3653,13 +3670,18 @@ Once that loop works reliably, expand the toolset.
 
 # 107. END STATE
 
-The ultimate goal is a Windows-native personal computer agent that can receive natural voice instructions and safely perform real operations across the user's computer.
+The ultimate goal is a Windows-native personal computer agent that can receive
+natural voice instructions and safely perform real operations across the user's
+computer.
 
 The user should eventually be able to say:
 
 > "Prepare everything I need for today's work."
 
-And the agent should understand the user's environment, inspect the required context, open applications, prepare projects, retrieve files, perform routine operations, interact with websites and applications, recover from normal errors, and report exactly what it did.
+And the agent should understand the user's environment, inspect the required
+context, open applications, prepare projects, retrieve files, perform routine
+operations, interact with websites and applications, recover from normal errors,
+and report exactly what it did.
 
 The computer remains the execution environment.
 

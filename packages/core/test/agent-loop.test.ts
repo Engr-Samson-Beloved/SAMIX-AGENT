@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { z } from 'zod';
 import { err, ok, verification, type AgentEvent, type AgentTool } from '@samix/shared';
-import { createRuntime, type PlanResult, type Planner, type Runtime } from '../dist/index.js';
+import {
+  createRuntime,
+  type ContinueRequest,
+  type PlanRequest,
+  type PlanResult,
+  type Planner,
+  type Runtime,
+} from '../dist/index.js';
 import { excludes, includes, matchObject, readNdjson, tempDir } from './helpers.ts';
 
 /**
@@ -81,6 +88,77 @@ const planFor = (tool: string, description = 'do the thing'): PlanResult => ({
 // ---------------------------------------------------------------------------
 
 describe('the Phase 1 loop, end to end', () => {
+  it('answers the active-window question from a local desktop observation', async () => {
+    const rt = build();
+    const active = rt.registry.get('screen.getActiveWindow');
+    assert.ok(active);
+    Object.assign(active, {
+      execute: () =>
+        Promise.resolve(
+          ok({
+            handle: 42,
+            title: 'Calculator',
+            app: 'Calculator',
+            processName: 'Calculator',
+            behindAgentWindow: false,
+          }),
+        ),
+    });
+
+    const observed = watch(rt);
+    rt.agent.start();
+    const { taskId } = rt.agent.submit('What window is active?', 'text');
+
+    assert.equal((await observed.done).type, 'task.completed');
+    assert.equal(rt.tasks.find(taskId)?.steps[0]?.tool, 'screen.getActiveWindow');
+    assert.equal(rt.tasks.find(taskId)?.summary, 'Done. Calculator is the active window.');
+  });
+
+  it('opens Calculator locally and asks for an expression when math was unspecified', async () => {
+    const rt = build();
+    const launch = rt.registry.get('app.launch');
+    const focus = rt.registry.get('window.focus');
+    assert.ok(launch);
+    assert.ok(focus);
+    Object.assign(launch, {
+      execute: () =>
+        Promise.resolve(
+          ok({ app: 'Calculator', executable: '/fixture/Calculator', alreadyRunning: false }),
+        ),
+      verify: () => Promise.resolve(verification('verified', 'Calculator was launched.')),
+    });
+    Object.assign(focus, {
+      execute: () =>
+        Promise.resolve(
+          ok({
+            handle: 42,
+            title: 'Calculator',
+            processName: 'Calculator',
+            focused: true,
+            how: 'test',
+          }),
+        ),
+      verify: () => Promise.resolve(verification('verified', 'Calculator is active.')),
+    });
+
+    rt.agent.start();
+    const opened = watch(rt);
+    const { taskId } = rt.agent.submit(
+      'Open Calculator and make some simple math calculations',
+      'text',
+    );
+
+    assert.equal((await opened.done).type, 'task.completed');
+    assert.deepEqual(
+      rt.tasks.find(taskId)?.steps.map((step) => step.tool),
+      ['app.launch', 'window.focus'],
+    );
+    assert.equal(
+      rt.tasks.find(taskId)?.summary,
+      'Calculator is open. Which expression should I calculate?',
+    );
+  });
+
   it('runs a real tool and reports a verified result', async () => {
     const rt = build();
     const { events, done } = watch(rt);
@@ -121,7 +199,8 @@ describe('the Phase 1 loop, end to end', () => {
     // The wiring behind multi-turn follow-ups. Without it the agent can offer
     // something and then not know it offered — which is how "yes, do that"
     // became "could you please clarify?" in real use.
-    const seen: Array<readonly { instruction: string; reply: string; tools: readonly string[] }[]> = [];
+    const seen: Array<readonly { instruction: string; reply: string; tools: readonly string[] }[]> =
+      [];
     const rt = build({
       planner: {
         name: 'recording (test)',
@@ -145,6 +224,279 @@ describe('the Phase 1 loop, end to end', () => {
     assert.equal(seen[1]?.length, 1, 'the second sees exactly the first exchange');
     assert.equal(seen[1]?.[0]?.instruction, 'what can you do?');
     assert.equal(seen[1]?.[0]?.reply, 'noted');
+  });
+
+  it('carries a verified app window into a later fresh snapshot and uses its element ref', async () => {
+    const snapshotHandles: number[] = [];
+    const setValueCalls: Array<{ handle: number; ref: number; tree: string; text: string }> = [];
+    const requests: PlanRequest[] = [];
+    const planner: Planner = {
+      name: 'window handoff (test)',
+      plan: (request) => {
+        requests.push(request);
+        if (request.task.instruction === 'Open Calculator') {
+          return Promise.resolve<PlanResult>({
+            kind: 'steps',
+            steps: [
+              { tool: 'app.launch', input: { name: 'Calculator' }, description: 'Open Calculator' },
+            ],
+          });
+        }
+
+        assert.equal(request.task.instruction, 'enter 2 + 2');
+        assert.deepEqual(request.referents.window, { handle: 42, title: 'Calculator' });
+        return Promise.resolve<PlanResult>({
+          kind: 'steps',
+          steps: [
+            {
+              tool: 'desktop.snapshot',
+              input: { handle: request.referents.window.handle },
+              description: 'Read the current Calculator controls',
+            },
+          ],
+        });
+      },
+      shouldContinue: ({ task }) => task.instruction !== 'Open Calculator',
+      continue: (request: ContinueRequest) => {
+        if (request.completedSteps.some((step) => step.tool === 'desktop.setValue')) {
+          return Promise.resolve({ kind: 'reply', message: 'The expression was entered.' });
+        }
+        const snapshot = request.completedSteps.find((step) => step.tool === 'desktop.snapshot');
+        if (!snapshot) return Promise.resolve({ kind: 'reply', message: '' });
+
+        const data = snapshot.result?.data as
+          { handle?: number; tree?: string; displayRef?: number } | undefined;
+        assert.equal(data?.handle, 42);
+        assert.equal(data?.tree, 'calculator-tree-after-launch');
+        assert.equal(data?.displayRef, 7);
+        return Promise.resolve<PlanResult>({
+          kind: 'steps',
+          steps: [
+            {
+              tool: 'desktop.setValue',
+              input: {
+                handle: data.handle,
+                ref: data.displayRef,
+                tree: data.tree,
+                text: '2 + 2',
+              },
+              description: 'Enter the expression in Calculator',
+            },
+          ],
+        });
+      },
+    };
+
+    const rt = build({ planner });
+    rt.config.update({ security: { trustedApplications: ['Calculator'] } });
+
+    // Replace only OS-facing methods with a deterministic window fixture; the
+    // real Agent, executor, task manager, registered desktop tools and context
+    // still run end to end.
+    const launch = rt.registry.get('app.launch');
+    const focus = rt.registry.get('window.focus');
+    const snapshot = rt.registry.get('desktop.snapshot');
+    const setValue = rt.registry.get('desktop.setValue');
+    assert.ok(launch);
+    assert.ok(focus);
+    assert.ok(snapshot);
+    assert.ok(setValue);
+    Object.assign(launch, {
+      execute: () =>
+        Promise.resolve(
+          ok({ app: 'Calculator', executable: '/fixture/Calculator', alreadyRunning: false }),
+        ),
+      verify: () => Promise.resolve(verification('verified', 'Calculator is running.')),
+    });
+    Object.assign(focus, {
+      execute: () =>
+        Promise.resolve(
+          ok({ handle: 42, title: 'Calculator', processName: 'Calculator', focused: true }),
+        ),
+      verify: () => Promise.resolve(verification('verified', 'Calculator is active.')),
+    });
+    Object.assign(snapshot, {
+      execute: (input: { handle?: number }) => {
+        assert.equal(input.handle, 42);
+        snapshotHandles.push(input.handle);
+        return Promise.resolve(
+          ok({ handle: input.handle, tree: 'calculator-tree-after-launch', displayRef: 7 }),
+        );
+      },
+    });
+    Object.assign(setValue, {
+      describeTarget: () => ({ application: 'Calculator' }),
+      execute: (input: { handle: number; ref: number; tree: string; text: string }) => {
+        setValueCalls.push(input);
+        return Promise.resolve(ok({ changed: true }));
+      },
+      verify: () => Promise.resolve(verification('verified', 'Calculator accepted the value.')),
+    });
+
+    rt.agent.start();
+    const opened = watch(rt);
+    rt.agent.submit('Open Calculator', 'text');
+    assert.equal((await opened.done).type, 'task.completed');
+    assert.deepEqual(rt.agent.status().lastTarget, {
+      app: 'Calculator',
+      windowVerified: true,
+    });
+
+    const followUp = watch(rt);
+    const entered = rt.agent.submit('enter 2 + 2', 'text');
+    const followUpOutcome = await followUp.done;
+    assert.equal(followUpOutcome.type, 'task.completed', JSON.stringify(followUpOutcome));
+
+    assert.deepEqual(requests[1]?.referents.window, { handle: 42, title: 'Calculator' });
+    assert.deepEqual(
+      snapshotHandles,
+      [42],
+      'the follow-up takes a new snapshot of the remembered window',
+    );
+    assert.deepEqual(setValueCalls, [
+      { handle: 42, ref: 7, tree: 'calculator-tree-after-launch', text: '2 + 2' },
+    ]);
+    assert.equal(rt.tasks.find(entered.taskId)?.steps.at(-1)?.status, 'succeeded');
+  });
+
+  it('keeps a verified app launch when macOS cannot expose its window', async () => {
+    let followUpReferents: PlanRequest['referents'] | undefined;
+    const rt = build({
+      planner: {
+        name: 'permission-aware open (test)',
+        plan: (request) => {
+          if (request.task.instruction === 'Open Calculator') {
+            return Promise.resolve<PlanResult>({
+              kind: 'steps',
+              steps: [
+                {
+                  tool: 'app.launch',
+                  input: { name: 'Calculator' },
+                  description: 'Open Calculator',
+                },
+              ],
+            });
+          }
+          followUpReferents = request.referents;
+          return Promise.resolve({ kind: 'reply', message: 'No Calculator window was verified.' });
+        },
+      },
+    });
+
+    const launch = rt.registry.get('app.launch');
+    const focus = rt.registry.get('window.focus');
+    assert.ok(launch);
+    assert.ok(focus);
+    Object.assign(launch, {
+      execute: () =>
+        Promise.resolve(
+          ok({ app: 'Calculator', executable: '/fixture/Calculator', alreadyRunning: false }),
+        ),
+      verify: () => Promise.resolve(verification('verified', 'Calculator was launched.')),
+    });
+    Object.assign(focus, {
+      execute: () =>
+        Promise.resolve(
+          err('UNSUPPORTED_PLATFORM', 'macOS Accessibility permission is missing.', {
+            recoverable: true,
+          }),
+        ),
+    });
+
+    rt.agent.start();
+    const opened = watch(rt);
+    const { taskId } = rt.agent.submit('Open Calculator', 'text');
+    assert.equal((await opened.done).type, 'task.completed');
+
+    const task = rt.tasks.find(taskId);
+    assert.equal(task?.steps[0]?.status, 'succeeded');
+    assert.equal(task?.steps[1]?.status, 'succeeded_unverified');
+    assert.match(task?.summary ?? '', /Calculator was launched/i);
+    assert.match(task?.summary ?? '', /Accessibility permission is missing/i);
+    assert.deepEqual(rt.agent.status().lastTarget, {
+      app: 'Calculator',
+      windowVerified: false,
+    });
+
+    const followUp = watch(rt);
+    rt.agent.submit('what window is available?', 'text');
+    assert.equal((await followUp.done).type, 'task.completed');
+    assert.equal(followUpReferents?.app, 'Calculator');
+    assert.equal(
+      followUpReferents?.window,
+      undefined,
+      'no handle is fabricated without observation',
+    );
+  });
+
+  it('launches a requested app before window lookup and stops when Accessibility is unavailable', async () => {
+    let windowListCalls = 0;
+    const rt = build({
+      planner: {
+        name: 'window lookup before launch (test)',
+        plan: () =>
+          Promise.resolve<PlanResult>({
+            kind: 'steps',
+            steps: [
+              {
+                tool: 'window.list',
+                input: { app: 'Calculator' },
+                description: 'Find the Calculator window',
+              },
+            ],
+          }),
+      },
+    });
+
+    const launch = rt.registry.get('app.launch');
+    const focus = rt.registry.get('window.focus');
+    const windowList = rt.registry.get('window.list');
+    assert.ok(launch);
+    assert.ok(focus);
+    assert.ok(windowList);
+    Object.assign(launch, {
+      execute: () =>
+        Promise.resolve(
+          ok({ app: 'Calculator', executable: '/fixture/Calculator', alreadyRunning: false }),
+        ),
+      verify: () => Promise.resolve(verification('verified', 'Calculator was launched.')),
+    });
+    Object.assign(focus, {
+      execute: () =>
+        Promise.resolve(
+          err('UNSUPPORTED_PLATFORM', 'macOS Accessibility permission is missing.', {
+            recoverable: false,
+          }),
+        ),
+    });
+    Object.assign(windowList, {
+      execute: () => {
+        windowListCalls += 1;
+        return Promise.resolve(ok({ windows: [] }));
+      },
+    });
+
+    rt.agent.start();
+    const opened = watch(rt);
+    const { taskId } = rt.agent.submit(
+      'Open Calculator and make some simple math calculations',
+      'text',
+    );
+
+    assert.equal((await opened.done).type, 'task.completed');
+    const task = rt.tasks.find(taskId);
+    assert.deepEqual(
+      task?.steps.map((step) => [step.tool, step.status]),
+      [
+        ['app.launch', 'succeeded'],
+        ['window.focus', 'succeeded_unverified'],
+        ['window.list', 'skipped'],
+      ],
+    );
+    assert.equal(windowListCalls, 0);
+    assert.match(task?.summary ?? '', /Calculator was launched/i);
+    assert.match(task?.summary ?? '', /did not perform the calculation/i);
+    assert.match(task?.summary ?? '', /Accessibility/i);
   });
 
   it('runs an offered action when the user simply agrees', async () => {
@@ -173,7 +525,10 @@ describe('the Phase 1 loop, end to end', () => {
 
     // Nothing ran: it was an offer, and the user was told what was on offer.
     assert.equal(rt.tasks.find(offered.taskId)?.steps.length, 0);
-    assert.equal(rt.tasks.find(offered.taskId)?.summary, 'That needs system details. Shall I read them?');
+    assert.equal(
+      rt.tasks.find(offered.taskId)?.summary,
+      'That needs system details. Shall I read them?',
+    );
 
     const second = watch(rt);
     const accepted = rt.agent.submit('yes do that then', 'text');
@@ -226,7 +581,11 @@ describe('the Phase 1 loop, end to end', () => {
               ? {
                   kind: 'propose',
                   message: 'Shall I open Notepad?',
-                  step: { description: 'open Notepad', tool: 'app.launch', input: { name: 'Notepad' } },
+                  step: {
+                    description: 'open Notepad',
+                    tool: 'app.launch',
+                    input: { name: 'Notepad' },
+                  },
                 }
               : { kind: 'reply', message: 'ok' },
           );
@@ -245,7 +604,10 @@ describe('the Phase 1 loop, end to end', () => {
 
     // The stored offer must not hijack an instruction that says something else.
     // "actually open Chrome" reaching the planner is the whole requirement.
-    assert.deepEqual(instructions, ['I need to write something down', 'actually open Chrome instead']);
+    assert.deepEqual(instructions, [
+      'I need to write something down',
+      'actually open Chrome instead',
+    ]);
   });
 
   it('tells the planner what "it" currently points at', async () => {
@@ -317,6 +679,114 @@ describe('the Phase 1 loop, end to end', () => {
   });
 });
 
+describe('runtime restart and interrupted-task recovery', () => {
+  it('persists mode, records interrupted read work, and replans it without replay', async () => {
+    const waitingRead: AgentTool<Record<string, never>, unknown> = {
+      name: 'demo.waitRead',
+      description: 'Hold a harmless read open while this test creates a new runtime.',
+      permission: 'read',
+      reversibility: 'reversible',
+      inputSchema: z.object({}),
+      verification: 'intrinsic',
+      execute: () => new Promise<never>(() => {}),
+    };
+    const freshRead: AgentTool<Record<string, never>, unknown> = {
+      name: 'demo.freshRead',
+      description: 'Return a fresh read after an interrupted task is replanned.',
+      permission: 'read',
+      reversibility: 'reversible',
+      inputSchema: z.object({}),
+      verification: 'intrinsic',
+      execute: () => Promise.resolve(ok({ observed: 'fresh state' })),
+    };
+    const first = build({
+      planner: fixedPlanner(planFor('demo.waitRead', 'hold the read open')),
+      tools: [waitingRead as unknown as AgentTool<never, unknown>],
+    });
+    let restarted: Runtime | undefined;
+
+    try {
+      first.agent.setMode('safe');
+      first.agent.start();
+      const started = first.bus.waitFor('tool.started', 5_000);
+      const { taskId } = first.agent.submit('read the fixture state', 'text');
+      await started;
+
+      restarted = createRuntime({
+        dataDir: dir,
+        logToStderr: false,
+        planner: () => ({
+          name: 'fresh-read (test)',
+          plan: (request) => {
+            assert.equal(request.task.resumedFromTaskId, taskId);
+            return Promise.resolve<PlanResult>(planFor('demo.freshRead', 'read current state'));
+          },
+        }),
+      });
+      runtime = restarted;
+      restarted.registry.register(waitingRead);
+      restarted.registry.register(freshRead);
+
+      assert.equal(restarted.agent.mode, 'safe', 'Agent.setMode survives a runtime restart');
+      const interrupted = restarted.tasks.find(taskId);
+      assert.equal(interrupted?.status, 'interrupted');
+      assert.equal(interrupted?.steps[0]?.status, 'cancelled');
+      assert.equal(interrupted?.steps[0]?.interruptedFromStatus, 'running');
+
+      const watched = watch(restarted);
+      const resumed = restarted.agent.resumeInterruptedTask(taskId);
+      assert.notEqual(resumed.taskId, taskId, 'resume creates a new task instead of replaying');
+      assert.equal((await watched.done).type, 'task.completed');
+      const next = restarted.tasks.find(resumed.taskId);
+      assert.equal(next?.resumedFromTaskId, taskId);
+      assert.deepEqual(
+        next?.steps.map((step) => step.tool),
+        ['demo.freshRead'],
+        'the new plan observes fresh state and never reruns the in-flight tool',
+      );
+    } finally {
+      first.shutdown();
+    }
+  });
+
+  it('refuses to resume an interrupted write that may already have changed state', async () => {
+    const waitingWrite: AgentTool<Record<string, never>, unknown> = {
+      name: 'demo.waitWrite',
+      description: 'Hold a reversible write open to test conservative restart recovery.',
+      permission: 'write',
+      reversibility: 'reversible',
+      inputSchema: z.object({}),
+      verification: 'explicit',
+      execute: () => new Promise<never>(() => {}),
+      verify: () => Promise.resolve(verification('verified', 'fixture write observed')),
+    };
+    const first = build({
+      planner: fixedPlanner(planFor('demo.waitWrite', 'hold the write open')),
+      tools: [waitingWrite as unknown as AgentTool<never, unknown>],
+    });
+
+    try {
+      first.agent.start();
+      const started = first.bus.waitFor('tool.started', 5_000);
+      const { taskId } = first.agent.submit('write fixture state', 'text');
+      await started;
+
+      const restarted = createRuntime({ dataDir: dir, logToStderr: false });
+      runtime = restarted;
+      restarted.registry.register(waitingWrite);
+
+      assert.equal(restarted.tasks.find(taskId)?.status, 'interrupted');
+      assert.throws(
+        () => restarted.agent.resumeInterruptedTask(taskId),
+        /will not auto-resume.*may have changed computer state/i,
+      );
+      restarted.shutdown();
+    } finally {
+      first.shutdown();
+    }
+  });
+});
+
 describe('continuation — asking the planner again once results are in (Planner.continue)', () => {
   /**
    * `plan()` is one blind turn: the model commits to tool arguments before
@@ -341,7 +811,11 @@ describe('continuation — asking the planner again once results are in (Planner
             assert.equal(request.completedSteps[0]?.status, 'succeeded');
             return Promise.resolve<PlanResult>(planFor('agent.getStatus', 'second read'));
           }
-          assert.equal(request.completedSteps.length, 2, 'the second round is visible on the next check');
+          assert.equal(
+            request.completedSteps.length,
+            2,
+            'the second round is visible on the next check',
+          );
           return Promise.resolve<PlanResult>({ kind: 'reply', message: '' });
         },
       },
@@ -353,7 +827,10 @@ describe('continuation — asking the planner again once results are in (Planner
     const outcome = await done;
     assert.equal(outcome.type, 'task.completed');
     const task = rt.tasks.find(taskId);
-    assert.deepEqual(task?.steps.map((s) => s.tool), ['system.getInfo', 'agent.getStatus']);
+    assert.deepEqual(
+      task?.steps.map((s) => s.tool),
+      ['system.getInfo', 'agent.getStatus'],
+    );
     assert.equal(task?.steps[1]?.status, 'succeeded');
     // Called twice: once producing the second step, once confirming nothing
     // remained after it — never fewer, never looping forever.
@@ -369,6 +846,29 @@ describe('continuation — asking the planner again once results are in (Planner
     const outcome = await done;
     assert.equal(outcome.type, 'task.completed');
     assert.equal(rt.tasks.find(taskId)?.steps.length, 1);
+  });
+
+  it('skips a continuation round when the planner marks a self-contained task complete', async () => {
+    let continues = 0;
+    const rt = build({
+      planner: {
+        name: 'self-contained (test)',
+        plan: () =>
+          Promise.resolve<PlanResult>(planFor('system.getInfo', 'read system information')),
+        shouldContinue: () => false,
+        continue: () => {
+          continues += 1;
+          return Promise.resolve<PlanResult>({ kind: 'reply', message: '' });
+        },
+      },
+    });
+    const { done } = watch(rt);
+    rt.agent.start();
+    rt.agent.submit('one thing', 'text');
+
+    const outcome = await done;
+    assert.equal(outcome.type, 'task.completed');
+    assert.equal(continues, 0, 'no unnecessary planner round-trip is made');
   });
 
   it('stops asking once maxContinuationRounds is reached, without failing what already succeeded', async () => {
@@ -389,7 +889,11 @@ describe('continuation — asking the planner again once results are in (Planner
     const { taskId } = rt.agent.submit('keep going', 'text');
 
     const outcome = await done;
-    assert.equal(outcome.type, 'task.completed', 'a round budget is not a failure — it is a stopping point');
+    assert.equal(
+      outcome.type,
+      'task.completed',
+      'a round budget is not a failure — it is a stopping point',
+    );
     const task = rt.tasks.find(taskId);
     assert.equal(task?.steps.length, 2, 'the initial step plus exactly one continuation round');
     assert.equal(continues, 1, 'a bound of 2 rounds means exactly one continuation call is made');
@@ -400,7 +904,8 @@ describe('continuation — asking the planner again once results are in (Planner
       planner: {
         name: 'asking (test)',
         plan: () => Promise.resolve<PlanResult>(planFor('system.getInfo', 'first read')),
-        continue: () => Promise.resolve<PlanResult>({ kind: 'clarify', question: 'Which one did you mean?' }),
+        continue: () =>
+          Promise.resolve<PlanResult>({ kind: 'clarify', question: 'Which one did you mean?' }),
       },
     });
     const { done } = watch(rt);
@@ -438,8 +943,16 @@ describe('continuation — asking the planner again once results are in (Planner
     const { taskId } = rt.agent.submit('do a lot', 'text');
 
     const outcome = await done;
-    assert.equal(outcome.type, 'task.completed', 'exceeding the limit stops the loop, it does not fail the task');
-    assert.equal(rt.tasks.find(taskId)?.steps.length, 1, 'only the round that fit within the limit ran');
+    assert.equal(
+      outcome.type,
+      'task.completed',
+      'exceeding the limit stops the loop, it does not fail the task',
+    );
+    assert.equal(
+      rt.tasks.find(taskId)?.steps.length,
+      1,
+      'only the round that fit within the limit ran',
+    );
     assert.equal(continues, 1, 'asked once, then stopped once the answer could not fit');
   });
 });
@@ -603,8 +1116,10 @@ describe('the verification guarantee (spec §29, development rule 25)', () => {
     assert.equal(rt.tasks.find(taskId)?.summary, 'Done. The kettle is now switched on.');
   });
 
-  it('reports a read-only step plainly, with no confirmation language', async () => {
-    const rt = build({ planner: fixedPlanner(planFor('system.getInfo', 'read system information')) });
+  it('answers a read-only system question from observed OS and CPU data', async () => {
+    const rt = build({
+      planner: fixedPlanner(planFor('system.getInfo', 'read system information')),
+    });
     const { done } = watch(rt);
     rt.agent.start();
     const { taskId } = rt.agent.submit('what am I running', 'text');
@@ -612,10 +1127,30 @@ describe('the verification guarantee (spec §29, development rule 25)', () => {
     await done;
 
     // A pure read verifies as `not-applicable`: its return value IS the
-    // observation, so there is nothing to confirm and nothing to hedge. It must
-    // not borrow either the confident or the doubtful phrasing.
-    const summary = rt.tasks.find(taskId)?.summary ?? '';
-    assert.equal(summary, 'Done. read system information.');
+    // observation, so the no-model fallback should answer from those values.
+    const task = rt.tasks.find(taskId);
+    const summary = task?.summary ?? '';
+    const data = task?.steps[0]?.result?.data as
+      | {
+          os?: { platform?: string };
+          hardware?: { cpuModel?: string };
+          user?: { homeDirectory?: string };
+        }
+      | undefined;
+
+    assert.equal(task?.steps[0]?.verification?.status, 'not-applicable');
+    assert.match(summary, /^Done\. OS: /);
+    if (data?.os?.platform) {
+      const platform =
+        ({ darwin: 'macOS', win32: 'Windows', linux: 'Linux' } as Record<string, string>)[
+          data.os.platform
+        ] ?? data.os.platform;
+      assert.ok(summary.includes(platform));
+    } else {
+      assert.fail('system.getInfo did not return the platform');
+    }
+    assert.ok(data?.hardware?.cpuModel && summary.includes(data.hardware.cpuModel));
+    if (data?.user?.homeDirectory) assert.equal(summary.includes(data.user.homeDirectory), false);
     assert.doesNotMatch(summary, /confirm|verif/i);
   });
 });
@@ -660,7 +1195,11 @@ describe('permissions and confirmation', () => {
     const requested = rt.bus.waitFor('confirmation.required', 5000);
     rt.agent.submit('send it', 'text');
     const { request } = await requested;
-    rt.agent.respondToConfirmation({ id: request.id, approved: true, approveRemainingInTask: false });
+    rt.agent.respondToConfirmation({
+      id: request.id,
+      approved: true,
+      approveRemainingInTask: false,
+    });
 
     assert.equal((await done).type, 'task.completed');
   });
@@ -673,7 +1212,11 @@ describe('permissions and confirmation', () => {
     const requested = rt.bus.waitFor('confirmation.required', 5000);
     const { taskId } = rt.agent.submit('send it', 'text');
     const { request } = await requested;
-    rt.agent.respondToConfirmation({ id: request.id, approved: false, approveRemainingInTask: false });
+    rt.agent.respondToConfirmation({
+      id: request.id,
+      approved: false,
+      approveRemainingInTask: false,
+    });
 
     await done;
     excludes(types(events), 'tool.started', 'event stream');
@@ -713,8 +1256,33 @@ describe('permissions and confirmation', () => {
 });
 
 describe('cancellation and emergency stop', () => {
+  it('keeps a late planner reply from settling the task submitted after Resume', async () => {
+    let finishFirst!: (result: PlanResult) => void;
+    const rt = build({
+      planner: {
+        name: 'delayed',
+        plan: ({ task }) =>
+          task.instruction === 'first'
+            ? new Promise((resolve) => {
+                finishFirst = resolve;
+              })
+            : new Promise<PlanResult>(() => {}),
+      },
+    });
+    rt.agent.start();
+    rt.agent.submit('first', 'text');
+    rt.agent.emergencyStop();
+    rt.agent.resume();
+    const second = rt.agent.submit('second', 'text');
+    finishFirst({ kind: 'reply', message: 'late reply' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(rt.agent.status().currentTask?.id, second.taskId);
+    rt.agent.emergencyStop();
+  });
   it('emergency stop cancels an in-flight task and latches the agent closed', () => {
-    const rt = build({ planner: { name: 'hanging', plan: () => new Promise<PlanResult>(() => {}) } });
+    const rt = build({
+      planner: { name: 'hanging', plan: () => new Promise<PlanResult>(() => {}) },
+    });
     rt.agent.start();
     const { taskId } = rt.agent.submit('something long', 'text');
 
@@ -767,7 +1335,8 @@ describe('failure reporting', () => {
       reversibility: 'reversible',
       inputSchema: z.object({}),
       verification: 'intrinsic',
-      execute: () => Promise.resolve(err('FILE_NOT_FOUND', 'No such file.', { recoverable: false })),
+      execute: () =>
+        Promise.resolve(err('FILE_NOT_FOUND', 'No such file.', { recoverable: false })),
     };
 
     const rt = build({

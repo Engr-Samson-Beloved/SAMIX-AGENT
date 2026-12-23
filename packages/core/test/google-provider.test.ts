@@ -39,7 +39,10 @@ function fakeFetch(responses: Array<{ status?: number; body: unknown }>): {
 
   const fetchImpl = ((url: string, init: RequestInit) => {
     calls.push({ url, init, body: JSON.parse(String(init.body)) as Record<string, unknown> });
-    const next = queue.shift() ?? { status: 500, body: { error: { message: 'no response queued' } } };
+    const next = queue.shift() ?? {
+      status: 500,
+      body: { error: { message: 'no response queued' } },
+    };
     return Promise.resolve(
       new Response(JSON.stringify(next.body), {
         status: next.status ?? 200,
@@ -107,11 +110,18 @@ describe('tool name encoding', () => {
 describe('function declarations', () => {
   test('omits parameters for a tool with no input', () => {
     const { declarations } = toFunctionDeclarations([
-      { name: 'agent.getStatus', description: 'Read the status.', parameters: { type: 'object', properties: {} } },
+      {
+        name: 'agent.getStatus',
+        description: 'Read the status.',
+        parameters: { type: 'object', properties: {} },
+      },
     ]);
 
     assert.equal(declarations[0]?.name, 'agent_getStatus');
-    assert.ok(!('parameters' in declarations[0]!), 'an empty parameter object is rejected by Gemini');
+    assert.ok(
+      !('parameters' in declarations[0]!),
+      'an empty parameter object is rejected by Gemini',
+    );
   });
 
   test('reports schema degradation without failing', () => {
@@ -124,7 +134,10 @@ describe('function declarations', () => {
     ]);
 
     assert.equal(declarations.length, 1);
-    assert.ok(warnings.some((w) => w.startsWith('demo.thing:')), 'warnings are attributed to the tool');
+    assert.ok(
+      warnings.some((w) => w.startsWith('demo.thing:')),
+      'warnings are attributed to the tool',
+    );
   });
 });
 
@@ -167,7 +180,9 @@ describe('GoogleProvider request shape', () => {
 
     await provider.generate(request());
 
-    const tools = calls[0]!.body['tools'] as Array<{ functionDeclarations: Array<{ name: string }> }>;
+    const tools = calls[0]!.body['tools'] as Array<{
+      functionDeclarations: Array<{ name: string }>;
+    }>;
     const names = tools[0]!.functionDeclarations.map((d) => d.name);
 
     // Both control functions travel with every request. Without `ask_user` the
@@ -181,7 +196,20 @@ describe('GoogleProvider request shape', () => {
     // `samix__propose_action` into `samix..propose.action` and the planner would
     // look for a tool by that name instead of recognising the control function.
     const { fetchImpl } = fakeFetch([
-      { body: { candidates: [{ content: { parts: [{ functionCall: { name: PROPOSE_ACTION_FUNCTION, args: { offer: 'shall I?' } } }] }, finishReason: 'STOP' }] } },
+      {
+        body: {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { functionCall: { name: PROPOSE_ACTION_FUNCTION, args: { offer: 'shall I?' } } },
+                ],
+              },
+              finishReason: 'STOP',
+            },
+          ],
+        },
+      },
     ]);
     const provider = new GoogleProvider({ apiKey: 'k', fetchImpl });
 
@@ -247,7 +275,9 @@ describe('GoogleProvider response parsing', () => {
   });
 
   test('decodes a function call back to the SAMIX tool name', async () => {
-    const { fetchImpl } = fakeFetch([{ body: callResponse('system_getInfo', { sections: ['os'] }) }]);
+    const { fetchImpl } = fakeFetch([
+      { body: callResponse('system_getInfo', { sections: ['os'] }) },
+    ]);
     const provider = new GoogleProvider({ apiKey: 'k', fetchImpl });
 
     const response = await provider.generate(request());
@@ -257,7 +287,9 @@ describe('GoogleProvider response parsing', () => {
   });
 
   test('passes the control function through without decoding it', async () => {
-    const { fetchImpl } = fakeFetch([{ body: callResponse(ASK_USER_FUNCTION, { question: 'Which one?' }) }]);
+    const { fetchImpl } = fakeFetch([
+      { body: callResponse(ASK_USER_FUNCTION, { question: 'Which one?' }) },
+    ]);
     const provider = new GoogleProvider({ apiKey: 'k', fetchImpl });
 
     const response = await provider.generate(request());
@@ -271,7 +303,9 @@ describe('GoogleProvider response parsing', () => {
         body: {
           candidates: [
             {
-              content: { parts: [{ text: 'internal musing', thought: true }, { text: 'real answer' }] },
+              content: {
+                parts: [{ text: 'internal musing', thought: true }, { text: 'real answer' }],
+              },
               finishReason: 'STOP',
             },
           ],
@@ -326,10 +360,17 @@ describe('GoogleProvider error handling', () => {
 
   test('separates a rate limit from a missing entitlement, though both are 429', async () => {
     const limited = fakeFetch([
-      { status: 429, body: { error: { status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded, retry later' } } },
+      {
+        status: 429,
+        body: { error: { status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded, retry later' } },
+      },
       { body: textResponse('after backoff') },
     ]);
-    const limitedProvider = new GoogleProvider({ apiKey: 'k', fetchImpl: limited.fetchImpl, maxAttempts: 2 });
+    const limitedProvider = new GoogleProvider({
+      apiKey: 'k',
+      fetchImpl: limited.fetchImpl,
+      maxAttempts: 2,
+    });
     assert.equal((await limitedProvider.generate(request())).text, 'after backoff');
 
     const unentitled = fakeFetch([
@@ -357,6 +398,36 @@ describe('GoogleProvider error handling', () => {
     assert.equal(unentitled.calls.length, 1, 'no entitlement never resolves by retrying');
   });
 
+  test('turns FreeModel token exhaustion into a precise next step', async () => {
+    const { fetchImpl, calls } = fakeFetch([
+      {
+        status: 402,
+        body: {
+          error: {
+            code: 'tokens_exhausted',
+            message: 'Your free 1M tokens are used up.',
+          },
+        },
+      },
+    ]);
+    const provider = new GoogleProvider({
+      apiKey: 'fm_test_secret',
+      baseUrl: 'https://freemodel.in/v1beta',
+      serviceName: 'FreeModel',
+      fetchImpl,
+      maxAttempts: 3,
+    });
+
+    await assert.rejects(provider.generate(request()), (error: LlmError) => {
+      assert.equal(error.kind, 'quota');
+      assert.equal(error.providerCode, 'tokens_exhausted');
+      assert.match(error.userMessage(), /run out of tokens for this cycle/i);
+      assert.match(error.userMessage(), /saved key and SAMIX connection are working/i);
+      return true;
+    });
+    assert.equal(calls.length, 1, 'an exhausted balance is not fixed by retrying');
+  });
+
   test('classifies auth and missing-model failures distinctly', async () => {
     for (const [status, kind] of [
       [401, 'auth'],
@@ -374,7 +445,10 @@ describe('GoogleProvider error handling', () => {
 
   test('treats a 400 mentioning the API key as an auth problem', async () => {
     const { fetchImpl } = fakeFetch([
-      { status: 400, body: { error: { message: 'API key not valid. Please pass a valid API key.' } } },
+      {
+        status: 400,
+        body: { error: { message: 'API key not valid. Please pass a valid API key.' } },
+      },
     ]);
     const provider = new GoogleProvider({ apiKey: 'k', fetchImpl, maxAttempts: 1 });
 
@@ -396,7 +470,10 @@ describe('GoogleProvider error handling', () => {
   });
 
   test('resolves the key per request, so a rotated key takes effect immediately', async () => {
-    const { fetchImpl, calls } = fakeFetch([{ body: textResponse('a') }, { body: textResponse('b') }]);
+    const { fetchImpl, calls } = fakeFetch([
+      { body: textResponse('a') },
+      { body: textResponse('b') },
+    ]);
     let current = 'first';
     const provider = new GoogleProvider({ apiKey: () => current, fetchImpl });
 
@@ -414,11 +491,14 @@ describe('GoogleProvider error handling', () => {
     const controller = new AbortController();
     controller.abort();
 
-    await assert.rejects(provider.generate(request({ signal: controller.signal })), (error: LlmError) => {
-      assert.equal(error.kind, 'cancelled');
-      assert.equal(error.retryable, false);
-      return true;
-    });
+    await assert.rejects(
+      provider.generate(request({ signal: controller.signal })),
+      (error: LlmError) => {
+        assert.equal(error.kind, 'cancelled');
+        assert.equal(error.retryable, false);
+        return true;
+      },
+    );
     assert.equal(calls.length, 0);
   });
 

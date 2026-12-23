@@ -1,8 +1,7 @@
-import {
-  APP_NAME,
-  type AppConfig,
-  type LogLevel,
-} from '@samix/shared';
+import fs from 'node:fs';
+import path from 'node:path';
+import { APP_NAME, type AppConfig, type LlmTestResult, type LogLevel } from '@samix/shared';
+import type { ResultOf } from '@samix/shared';
 import { Agent } from './agent/agent.js';
 import { AgentContext } from './agent/context.js';
 import { StepExecutor } from './agent/executor.js';
@@ -10,7 +9,14 @@ import { HybridPlanner } from './agent/hybrid-planner.js';
 import { LlmPlanner } from './agent/llm-planner.js';
 import { RuleBasedPlanner, type Planner } from './agent/planner.js';
 import { TaskManager } from './agent/task-manager.js';
-import { createProvider, ModelRouter, toFunctionDeclarations } from './ai/index.js';
+import {
+  createConfiguredProvider,
+  LlmError,
+  ModelRouter,
+  providerHasCredentials,
+  toFunctionDeclarations,
+  type LlmProvider,
+} from './ai/index.js';
 import { ConfigStore } from './config/config-store.js';
 import { createAppPaths, type AppPaths } from './config/paths.js';
 import { EventBus } from './events/event-bus.js';
@@ -27,6 +33,7 @@ import { DesktopSidecar } from './tools/desktop/sidecar.js';
 import { createResilientWindowAutomation } from './tools/desktop/window-automation.js';
 import { windowsAutomation } from './tools/windows/tools.js';
 import type { ToolRegistry } from './tools/registry.js';
+import { VoiceService } from './voice/voice-service.js';
 
 /**
  * Composition root.
@@ -53,8 +60,12 @@ export interface RuntimeOptions {
   readonly dataDir?: string;
   /** Mirror logs to stderr. Never stdout — that is the IPC channel. */
   readonly logToStderr?: boolean;
+  /** The native host owns durable credentials and synchronises them over IPC. */
+  readonly nativeCredentialStore?: boolean;
   /** Substitute planner. Phase 3 injects the Anthropic-backed one here. */
   readonly planner?: (registry: ToolRegistry) => Planner;
+  /** Replace the configured provider in focused runtime tests. */
+  readonly llmProvider?: LlmProvider;
 }
 
 export interface Runtime {
@@ -65,10 +76,18 @@ export interface Runtime {
   readonly permissions: PermissionEngine;
   readonly pathPolicy: PathPolicy;
   readonly secrets: SecretStore;
+  readonly credentialsPersistent: boolean;
   readonly logger: LoggerService;
   readonly log: Logger;
   readonly paths: AppPaths;
   readonly tasks: TaskManager;
+  readonly voice: VoiceService;
+  /** Start scheduled work after native credentials have been synchronised. */
+  activate(): Promise<void>;
+  /** Make a minimal request to the selected provider and return an actionable result. */
+  testLlm(): Promise<LlmTestResult>;
+  /** Clear task records, local logs, cached browser artifacts and session context. */
+  clearLocalActivity(): Promise<ResultOf<'privacy.activity.clear'>>;
   shutdown(): void;
 }
 
@@ -111,12 +130,23 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     bus.emit({ type: 'log', entry, at: entry.timestamp });
   });
 
+  const voice = new VoiceService({
+    command: process.platform === 'darwin' ? process.env['SAMIX_MAC_VOICE_PROVIDER'] : undefined,
+    microphoneDisabled: () => {
+      const current = config.get().voice;
+      return !current.enabled || current.microphoneDisabled;
+    },
+    bus,
+    logger: rootLog.child('voice'),
+  });
+
   // --- security ------------------------------------------------------------
   const permissions = new PermissionEngine();
   const pathPolicy = new PathPolicy(initial.security);
   const commandPolicy = new CommandPolicy(initial.developer.terminal);
   const schedulerStore = new SchedulerStore(paths.schedulesFile, rootLog.child('scheduler-store'));
   const secrets = new DevEnvSecretStore();
+  const credentialsPersistent = options.nativeCredentialStore ?? secrets.isPersistent();
 
   // --- tools ---------------------------------------------------------------
   // The status tool needs the agent, and the agent needs the registry. Broken
@@ -130,9 +160,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
 
   // Desktop control sidecar (Phase 7). Constructed here, spawned on first use —
   // nothing starts a process that can drive the user's mouse just because the
-  // agent booted. The window tools get a resilient wrapper: the sidecar when it
-  // works, the original PowerShell implementation when it does not, and the same
-  // behaviour either way.
+  // agent booted. Windows can use the PowerShell fallback; macOS reports native
+  // Accessibility failures directly rather than trying a Windows-only path.
   const desktop = new DesktopSidecar({
     config: () => config.get().automation.desktop,
     logger: rootLog,
@@ -142,14 +171,17 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     sidecar: desktop,
     fallback: windowsAutomation,
     logger: rootLog,
+    fallbackOnFailure: process.platform !== 'darwin',
     onPathChange: (status) => {
       agentRef.current?.setSubsystem({
         name: 'windows',
-        status: 'ready',
+        status: status.available ? 'ready' : 'unavailable',
         // `status.detail` already names the path it is on, so prefixing it again
         // produced "PowerShell — PowerShell — …" in /status.
         detail:
-          status.path === 'sidecar' ? `UI Automation sidecar — ${status.detail}` : status.detail,
+          status.path === 'sidecar'
+            ? `${process.platform === 'darwin' ? 'macOS Accessibility' : 'UI Automation sidecar'} — ${status.detail}`
+            : status.detail,
       });
     },
   });
@@ -181,7 +213,20 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   });
 
   // --- agent ---------------------------------------------------------------
-  const tasks = new TaskManager();
+  const tasks = new TaskManager({
+    file: paths.taskHistoryFile,
+    onPersistenceError: (detail) => {
+      log.error('task history persistence failed', { detail });
+      agentRef.current?.setSubsystem({ name: 'task history', status: 'error', detail });
+    },
+    onPersistenceRecovered: () => {
+      agentRef.current?.setSubsystem({
+        name: 'task history',
+        status: 'ready',
+        detail: paths.taskHistoryFile,
+      });
+    },
+  });
 
   // --- planning ------------------------------------------------------------
   // Every registered tool's schema is projected into the provider's dialect
@@ -191,30 +236,34 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   // asks for something.
   const fallbackPlanner = new RuleBasedPlanner(registry);
   const router = new ModelRouter(() => config.get().llm);
-  const provider = createProvider(initial.llm.provider, {
-    // Resolved per request, so a key pasted into Settings takes effect on the
-    // next turn rather than the next restart.
-    apiKey: () => secrets.get('google.apiKey'),
-  });
+  // Provider selection and key rotation take effect on the next turn.
+  const resolveSecret = (key: Parameters<SecretStore['get']>[0]): Promise<string | undefined> =>
+    secrets.get(key);
+  const provider =
+    options.llmProvider ?? createConfiguredProvider(() => config.get().llm, resolveSecret);
   const llmPlanner = new LlmPlanner({
     provider,
     router,
     registry,
     config: () => config.get(),
     logger: rootLog,
+    authorizeDataTransfer: (request) =>
+      agentRef.current?.requestProviderDataConsent(request) ?? Promise.resolve(false),
   });
   const planner = options.planner
     ? options.planner(registry)
     : new HybridPlanner({
         llm: llmPlanner,
         fallback: fallbackPlanner,
-        hasCredentials: async () => (await secrets.get('google.apiKey')) !== undefined,
+        hasCredentials: () => providerHasCredentials(config.get().llm.provider, resolveSecret),
+        tryDeterministic: (request) => fallbackPlanner.tryPlan(request),
         logger: rootLog,
       });
 
   try {
     const { warnings } = toFunctionDeclarations(registry.toLlmSchemas('developer'));
-    for (const warning of warnings) log.warn('tool schema degraded for the LLM', { detail: warning });
+    for (const warning of warnings)
+      log.warn('tool schema degraded for the LLM', { detail: warning });
   } catch (cause) {
     // A tool name that cannot be encoded is a programming error, and one that
     // would break tool calling for every tool. Fail loudly at boot.
@@ -267,8 +316,6 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     bus,
     logger: rootLog,
   });
-  scheduler.start();
-
   // --- react to configuration changes at runtime ---------------------------
   config.onChange((next) => {
     logger.setLevel(next.logging.level as LogLevel);
@@ -283,30 +330,48 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   // shows "arrives in Phase N", not a red error for something never built.
   agent.setSubsystem({ name: 'configuration', status: 'ready', detail: paths.configFile });
   agent.setSubsystem({ name: 'logging', status: 'ready', detail: paths.logFile });
-  agent.setSubsystem({ name: 'audit', status: initial.logging.auditEnabled ? 'ready' : 'unavailable' });
+  agent.setSubsystem({
+    name: 'audit',
+    status: initial.logging.auditEnabled ? 'ready' : 'unavailable',
+  });
   agent.setSubsystem({ name: 'tools', status: 'ready', detail: `${registry.size} registered` });
-  agent.setSubsystem({ name: 'permissions', status: 'ready', detail: `mode: ${initial.automation.mode}` });
+  agent.setSubsystem({
+    name: 'task history',
+    status: tasks.persistent ? 'ready' : 'error',
+    detail: tasks.persistenceDetail ?? paths.taskHistoryFile,
+  });
+  agent.setSubsystem({
+    name: 'permissions',
+    status: 'ready',
+    detail: `mode: ${initial.automation.mode}`,
+  });
   agent.setSubsystem({ name: 'planner', status: 'ready', detail: planner.name });
   agent.setSubsystem({
     name: 'secrets',
-    status: secrets.isPersistent() ? 'ready' : 'unavailable',
-    detail: secrets.isPersistent()
+    status: credentialsPersistent ? 'ready' : 'unavailable',
+    detail: credentialsPersistent
       ? 'OS credential store'
       : 'in-memory, seeded from the environment — the OS credential store is still pending',
   });
-  agent.setSubsystem({ name: 'voice', status: 'not-implemented', detail: 'Phase 2' });
+  agent.setSubsystem({
+    name: 'voice',
+    status: voice.available ? 'ready' : 'not-implemented',
+    detail: voice.available
+      ? 'local macOS push-to-talk; speech must be supported on-device'
+      : 'local macOS push-to-talk helper is not available in this build',
+  });
   agent.setSubsystem({
     name: 'filesystem',
     status: 'ready',
     detail: `${initial.security.trustedFolders.length} trusted folders; writes are refused elsewhere`,
   });
+  const nativeAppControlSupported = process.platform === 'win32' || process.platform === 'darwin';
   agent.setSubsystem({
     name: 'applications',
-    status: process.platform === 'win32' ? 'ready' : 'unavailable',
-    detail:
-      process.platform === 'win32'
-        ? 'launch, close and list installed applications'
-        : 'process control is implemented for Windows only',
+    status: nativeAppControlSupported ? 'ready' : 'unavailable',
+    detail: nativeAppControlSupported
+      ? 'launch, close and list installed applications'
+      : 'application control is implemented for Windows and macOS only',
   });
   agent.setSubsystem({
     name: 'browser',
@@ -333,27 +398,221 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     detail:
       process.platform === 'win32'
         ? 'list, focus and close desktop windows; the UI Automation sidecar starts on first use'
-        : 'window management is implemented for Windows only',
+        : process.platform === 'darwin'
+          ? 'macOS Accessibility window helper starts on first use; permission is checked before reading windows'
+          : 'window management is implemented for Windows and macOS only',
   });
 
   // Whether an API key exists is an async question, and blocking startup on the
   // secret store would make the window slow to appear for a fact the UI can
   // absorb a moment later. Report the honest interim state, then correct it.
-  agent.setSubsystem({ name: 'llm', status: 'unavailable', detail: 'checking credentials…' });
-  void secrets
-    .get('google.apiKey')
-    .then((key) => {
+  const nativeCredentialStore = options.nativeCredentialStore === true;
+  agent.setSubsystem({
+    name: 'llm',
+    status: 'unavailable',
+    detail: nativeCredentialStore
+      ? 'waiting for saved credentials from the macOS Keychain…'
+      : 'checking credentials…',
+  });
+  const refreshInitialLlmStatus = async (): Promise<void> => {
+    const selected = config.get().llm;
+    try {
+      const configured = await providerHasCredentials(selected.provider, resolveSecret);
+      const current = config.get().llm;
+      // A provider/model switch may happen while the credential store responds.
+      // Never publish a result for the old selection over the current status.
+      if (
+        current.provider !== selected.provider ||
+        current.plannerModel !== selected.plannerModel ||
+        current.fastModel !== selected.fastModel
+      ) {
+        return;
+      }
       agent.setSubsystem({
         name: 'llm',
-        status: key ? 'ready' : 'unavailable',
-        detail: key
-          ? `${initial.llm.provider}: ${initial.llm.plannerModel} / ${initial.llm.fastModel}`
+        status: configured ? 'ready' : 'unavailable',
+        detail: configured
+          ? `${selected.provider}: ${selected.plannerModel} / ${selected.fastModel}`
           : 'no API key configured — planning falls back to deterministic rules',
       });
-    })
-    .catch((cause: unknown) => {
+    } catch (cause) {
       agent.setSubsystem({ name: 'llm', status: 'error', detail: String(cause) });
+    }
+  };
+  const testLlm = async (): Promise<LlmTestResult> => {
+    const selected = config.get().llm;
+    const startedAt = Date.now();
+    const base = { provider: selected.provider, model: selected.plannerModel } as const;
+
+    try {
+      if (!(await providerHasCredentials(selected.provider, resolveSecret))) {
+        const result: LlmTestResult = {
+          ...base,
+          ok: false,
+          durationMs: Date.now() - startedAt,
+          message: `No API key is saved for ${selected.provider}. Add one in Settings → AI planning.`,
+        };
+        agent.setSubsystem({ name: 'llm', status: 'unavailable', detail: result.message });
+        return result;
+      }
+
+      const probeTool = {
+        // Dotted SAMIX names are encoded to provider-safe underscores at the
+        // wire boundary. Raw underscores are reserved because they would make
+        // decoding a model's tool call ambiguous.
+        name: 'samix.connectionCheck',
+        description: 'Return this call to confirm SAMIX tool calling works. Do not execute it.',
+        parameters: {
+          type: 'object',
+          properties: { result: { type: 'string', enum: ['ok'] } },
+          required: ['result'],
+        },
+      };
+      const models = [...new Set([selected.plannerModel, selected.fastModel])];
+      for (const model of models) {
+        const response = await provider.generate({
+          model,
+          system:
+            'You are checking whether SAMIX can use this model for computer tasks. Call the supplied tool with result set to ok. Do not answer in prose.',
+          messages: [{ role: 'user', text: 'Call samix.connectionCheck now with result "ok".' }],
+          tools: [probeTool],
+          maxOutputTokens: 64,
+          temperature: 0,
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!response.toolCalls.some((call) => call.name === probeTool.name)) {
+          const result: LlmTestResult = {
+            provider: selected.provider,
+            model,
+            ok: false,
+            durationMs: Date.now() - startedAt,
+            message: `${model} responded, but did not return SAMIX's test tool call. Check that the selected model supports tool calling.`,
+          };
+          agent.setSubsystem({ name: 'llm', status: 'error', detail: result.message });
+          return result;
+        }
+      }
+
+      const result: LlmTestResult = {
+        ...base,
+        ok: true,
+        durationMs: Date.now() - startedAt,
+        message:
+          models.length === 1
+            ? 'The selected model reached the provider and returned a SAMIX tool call.'
+            : `The planner and fast models (${models.join(', ')}) reached the provider and returned SAMIX tool calls.`,
+      };
+      agent.setSubsystem({ name: 'llm', status: 'ready', detail: result.message });
+      return result;
+    } catch (cause) {
+      if (!(cause instanceof LlmError)) {
+        log.error('LLM connection test failed before a provider result was available', {
+          provider: selected.provider,
+          model: selected.plannerModel,
+          cause,
+        });
+      }
+      const result: LlmTestResult = {
+        ...base,
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        message:
+          cause instanceof LlmError
+            ? cause.userMessage()
+            : 'The AI provider connection test failed. Check the provider, model, and network settings.',
+      };
+      agent.setSubsystem({ name: 'llm', status: 'error', detail: result.message });
+      return result;
+    }
+  };
+
+  const clearLocalActivity = async (): Promise<ResultOf<'privacy.activity.clear'>> => {
+    if (tasks.hasActiveTask) {
+      throw new Error('Wait for the current task to finish before clearing local activity.');
+    }
+
+    const failures = new Set<ResultOf<'privacy.activity.clear'>['failures'][number]>();
+    let taskRecordsRemoved = 0;
+    let diagnosticLogFilesCleared = 0;
+    let auditLogCleared = false;
+    let cachedArtifactsCleared = false;
+    let sessionContextCleared = false;
+
+    try {
+      await voice.cancel();
+    } catch {
+      failures.add('session-context');
+    }
+
+    try {
+      taskRecordsRemoved = tasks.clearHistory();
+      for (const name of fs.readdirSync(paths.root)) {
+        if (
+          /^tasks\.corrupt-[\w.-]+\.json$/u.test(name) ||
+          /^\.tasks\.\d+\.[\da-f-]+\.tmp$/u.test(name)
+        ) {
+          fs.rmSync(path.join(paths.root, name), { force: true });
+        }
+      }
+    } catch {
+      failures.add('task-history');
+    }
+
+    try {
+      diagnosticLogFilesCleared = await logger.clearHistory();
+    } catch {
+      failures.add('diagnostic-logs');
+    }
+
+    try {
+      await audit.clear();
+      auditLogCleared = true;
+    } catch {
+      failures.add('audit-log');
+    }
+
+    try {
+      await browser.clearCachedProfile();
+      fs.rmSync(paths.cacheDir, { recursive: true, force: true });
+      cachedArtifactsCleared = true;
+    } catch {
+      failures.add('cached-artifacts');
+    }
+
+    try {
+      agent.clearSessionContext();
+      llmPlanner.clearDataTransferDecisions();
+      sessionContextCleared = true;
+    } catch {
+      failures.add('session-context');
+    }
+
+    return {
+      completed: failures.size === 0,
+      taskRecordsRemoved,
+      diagnosticLogFilesCleared,
+      auditLogCleared,
+      cachedArtifactsCleared,
+      sessionContextCleared,
+      failures: [...failures],
+    };
+  };
+  let activation: Promise<void> | undefined;
+  const activate = (): Promise<void> => {
+    if (activation) return activation;
+    // Check credentials before the scheduler's immediate first tick. In the
+    // packaged app, the Tauri host hydrates Keychain into the core before it
+    // calls this method, so due jobs cannot silently take the rule-based path.
+    activation = refreshInitialLlmStatus().then(() => {
+      scheduler.start();
+      log.info('runtime activated');
     });
+    return activation;
+  };
+
+  // CLI/dev runtimes have their secret store synchronously available. The
+  // packaged macOS host waits for its Keychain bridge before activating work.
+  if (!nativeCredentialStore) void Promise.resolve().then(activate);
 
   let shuttingDown = false;
   const shutdown = (): void => {
@@ -365,6 +624,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     // Release the CDP connection, never the browser itself: the user's windows
     // and tabs are theirs, and an agent that closes them on exit has overstepped.
     void browser.dispose();
+    void voice.dispose();
     // The sidecar is a child process holding an open pipe. Left running it would
     // be an orphan with the ability to read the user's screen.
     void desktop.dispose();
@@ -381,10 +641,15 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     permissions,
     pathPolicy,
     secrets,
+    credentialsPersistent,
     logger,
     log,
     paths,
     tasks,
+    voice,
+    activate,
+    testLlm,
+    clearLocalActivity,
     shutdown,
   };
 }

@@ -1,6 +1,11 @@
 import { z } from 'zod';
 import { AgentModeSchema } from './mode.js';
-import { PermissionLevelSchema, ToolErrorSchema, ToolResultSchema, VerificationSchema } from './tool.js';
+import {
+  PermissionLevelSchema,
+  ToolErrorSchema,
+  ToolResultSchema,
+  VerificationSchema,
+} from './tool.js';
 
 /**
  * Agent state, mode and task types (spec §27, §28, §55).
@@ -34,7 +39,11 @@ export const AgentStateSchema = z.enum(AGENT_STATES);
 export type AgentState = (typeof AGENT_STATES)[number];
 
 /** States from which no further transition occurs except back to `idle`. */
-export const TERMINAL_STATES = ['completed', 'failed', 'cancelled'] as const satisfies readonly AgentState[];
+export const TERMINAL_STATES = [
+  'completed',
+  'failed',
+  'cancelled',
+] as const satisfies readonly AgentState[];
 export type TerminalState = (typeof TERMINAL_STATES)[number];
 
 // ---------------------------------------------------------------------------
@@ -81,6 +90,8 @@ export const TaskStepSchema = z.object({
   tool: z.string(),
   input: z.unknown(),
   status: StepStatusSchema,
+  /** Step status immediately before restart interruption, when known. */
+  interruptedFromStatus: StepStatusSchema.optional(),
   result: ToolResultSchema.optional(),
   verification: VerificationSchema.optional(),
   error: ToolErrorSchema.optional(),
@@ -97,6 +108,8 @@ export const TaskSchema = z.object({
   instruction: z.string(),
   /** How the instruction arrived. */
   source: z.enum(['voice', 'text', 'hotkey', 'schedule']),
+  /** The interrupted task a user explicitly asked SAMIX to resume. */
+  resumedFromTaskId: z.string().optional(),
   status: TaskStatusSchema,
   mode: AgentModeSchema,
   steps: z.array(TaskStepSchema),
@@ -145,8 +158,16 @@ export type ConfirmationResponse = z.infer<typeof ConfirmationResponseSchema>;
 // ---------------------------------------------------------------------------
 
 export const AgentStatusSchema = z.object({
+  stopped: z.boolean().optional(),
   state: AgentStateSchema,
   mode: AgentModeSchema,
+  /** Session-only desktop context; this describes a target, never screen contents. */
+  lastTarget: z
+    .object({
+      app: z.string().optional(),
+      windowVerified: z.boolean(),
+    })
+    .optional(),
   currentTask: TaskSchema.optional(),
   pendingConfirmation: ConfirmationRequestSchema.optional(),
   /** False until every subsystem has reported ready (spec §2 launch sequence). */

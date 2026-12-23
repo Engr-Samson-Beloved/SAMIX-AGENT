@@ -42,7 +42,15 @@ const SENSITIVE_KEY_PARTS = [
  * Spec §37 forbids logging private messages; we keep the key visible so the
  * shape of the call is still debuggable, but drop the content.
  */
-const PRIVATE_CONTENT_KEYS = ['message', 'messagetext', 'transcript', 'clipboard', 'body'] as const;
+const PRIVATE_CONTENT_KEYS = [
+  'message',
+  'messagetext',
+  'transcript',
+  'clipboard',
+  'body',
+  'text',
+  'value',
+] as const;
 
 const VALUE_PATTERNS: ReadonlyArray<RegExp> = [
   // Anthropic
@@ -152,8 +160,7 @@ export function redact(value: unknown, depth = 0, seen: WeakSet<object> = new We
       if (keyIsSensitive(key)) {
         out[key] = REDACTED;
       } else if (keyIsPrivateContent(key)) {
-        out[key] =
-          typeof v === 'string' ? `[${v.length} chars withheld]` : '[content withheld]';
+        out[key] = typeof v === 'string' ? `[${v.length} chars withheld]` : '[content withheld]';
       } else {
         out[key] = redact(v, depth + 1, seen);
       }

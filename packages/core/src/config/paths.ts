@@ -28,6 +28,10 @@ export interface AppPaths {
   readonly databaseFile: string;
   /** Scheduled jobs (Phase 12) — a small JSON store, not part of `databaseFile`. */
   readonly schedulesFile: string;
+  /** Recent tasks and restart-interrupted task records. */
+  readonly taskHistoryFile: string;
+  /** Hashed per-phone bearer credentials for the opt-in loopback gateway. */
+  readonly phoneDevicesFile: string;
   /** Crash-recovery marker for in-flight tasks (spec §67). */
   readonly runtimeStateFile: string;
   /** Scratch space for screenshots and temp artefacts. */
@@ -56,6 +60,8 @@ export function createAppPaths(root: string = resolveRoot()): AppPaths {
     auditFile: path.join(logDir, 'audit.log'),
     databaseFile: path.join(root, 'samix.sqlite'),
     schedulesFile: path.join(root, 'schedules.json'),
+    taskHistoryFile: path.join(root, 'tasks.json'),
+    phoneDevicesFile: path.join(root, 'phone-devices.json'),
     runtimeStateFile: path.join(root, 'runtime-state.json'),
     cacheDir: path.join(root, 'cache'),
   };
@@ -68,9 +74,5 @@ export function createAppPaths(root: string = resolveRoot()): AppPaths {
  */
 export function defaultTrustedFolders(): string[] {
   const home = homedir();
-  return [
-    path.join(home, 'Documents'),
-    path.join(home, 'Desktop'),
-    path.join(home, 'Downloads'),
-  ];
+  return [path.join(home, 'Documents'), path.join(home, 'Desktop'), path.join(home, 'Downloads')];
 }

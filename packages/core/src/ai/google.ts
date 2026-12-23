@@ -54,6 +54,8 @@ export interface GoogleProviderOptions {
    */
   readonly apiKey: string | (() => string | undefined | Promise<string | undefined>);
   readonly baseUrl?: string;
+  /** Provider name used in connection and timeout messages. */
+  readonly serviceName?: string;
   /** Wall-clock budget for one attempt, excluding retries. */
   readonly requestTimeoutMs?: number;
   /** Total attempts including the first. 1 disables retrying. */
@@ -109,7 +111,10 @@ export const ASK_USER_DECLARATION = {
   parameters: {
     type: 'object',
     properties: {
-      question: { type: 'string', description: 'The question to put to the user, in one sentence.' },
+      question: {
+        type: 'string',
+        description: 'The question to put to the user, in one sentence.',
+      },
       options: {
         type: 'array',
         description: 'Optional list of concrete choices the user can pick from.',
@@ -239,6 +244,7 @@ export class GoogleProvider implements LlmProvider {
 
   private readonly resolveKey: () => string | undefined | Promise<string | undefined>;
   private readonly baseUrl: string;
+  private readonly serviceName: string;
   private readonly requestTimeoutMs: number;
   private readonly maxAttempts: number;
   private readonly fetchImpl: typeof fetch;
@@ -246,8 +252,11 @@ export class GoogleProvider implements LlmProvider {
 
   constructor(options: GoogleProviderOptions) {
     this.resolveKey =
-      typeof options.apiKey === 'function' ? options.apiKey : (): string => options.apiKey as string;
+      typeof options.apiKey === 'function'
+        ? options.apiKey
+        : (): string => options.apiKey as string;
     this.baseUrl = options.baseUrl ?? DEFAULT_BASE_URL;
+    this.serviceName = options.serviceName ?? 'Google Gemini';
     this.requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
     this.maxAttempts = Math.max(1, options.maxAttempts ?? 3);
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
@@ -269,19 +278,41 @@ export class GoogleProvider implements LlmProvider {
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
       // Cancellation is checked before every attempt, not only at entry, so a
       // stop during backoff takes effect immediately.
-      if (request.signal.aborted) throw new LlmError('cancelled', 'Cancelled before the request was sent.');
+      if (request.signal.aborted)
+        throw new LlmError('cancelled', 'Cancelled before the request was sent.');
 
       const attemptStarted = Date.now();
       let status: number | undefined;
       try {
-        const { payload, httpStatus } = await this.attempt(url, body, apiKey, request.signal);
+        const { payload, httpStatus } = await this.attempt(
+          url,
+          body,
+          apiKey,
+          request.signal,
+          this.serviceName,
+        );
         status = httpStatus;
-        this.onAttempt?.({ model: request.model, attempt, durationMs: Date.now() - attemptStarted, status, error: undefined });
-        return this.parseResponse(payload, request.model, Date.now() - started);
+        this.onAttempt?.({
+          model: request.model,
+          attempt,
+          durationMs: Date.now() - attemptStarted,
+          status,
+          error: undefined,
+        });
+        return this.parseResponse(payload, request.model, Date.now() - started, this.serviceName);
       } catch (cause) {
-        const error = cause instanceof LlmError ? cause : classifyThrown(cause, request.signal);
+        const error =
+          cause instanceof LlmError
+            ? cause
+            : classifyThrown(cause, request.signal, this.serviceName);
         status = error.status;
-        this.onAttempt?.({ model: request.model, attempt, durationMs: Date.now() - attemptStarted, status, error });
+        this.onAttempt?.({
+          model: request.model,
+          attempt,
+          durationMs: Date.now() - attemptStarted,
+          status,
+          error,
+        });
 
         // A cancelled request is not a failure to retry — the user asked us to
         // stop, and retrying would ignore that.
@@ -337,6 +368,7 @@ export class GoogleProvider implements LlmProvider {
     body: Record<string, unknown>,
     apiKey: string,
     signal: AbortSignal,
+    serviceName: string,
   ): Promise<{ payload: unknown; httpStatus: number }> {
     // Two independent reasons to abort: the caller stopped us, or this attempt
     // outran its budget. `AbortSignal.any` lets one listener serve both.
@@ -356,7 +388,7 @@ export class GoogleProvider implements LlmProvider {
         signal: combined,
       });
     } catch (cause) {
-      throw classifyThrown(cause, signal);
+      throw classifyThrown(cause, signal, serviceName);
     }
 
     const text = await response.text();
@@ -365,18 +397,27 @@ export class GoogleProvider implements LlmProvider {
       payload = text === '' ? {} : JSON.parse(text);
     } catch {
       if (response.ok) {
-        throw new LlmError('malformed_response', 'Gemini returned a body that is not JSON.', {
-          status: response.status,
-        });
+        throw new LlmError(
+          'malformed_response',
+          `${serviceName} returned a body that is not JSON.`,
+          {
+            status: response.status,
+          },
+        );
       }
       payload = {};
     }
 
-    if (!response.ok) throw classifyHttp(response.status, payload, text);
+    if (!response.ok) throw classifyHttp(response.status, payload, text, serviceName);
     return { payload, httpStatus: response.status };
   }
 
-  private parseResponse(payload: unknown, requestedModel: string, durationMs: number): LlmResponse {
+  private parseResponse(
+    payload: unknown,
+    requestedModel: string,
+    durationMs: number,
+    serviceName: string,
+  ): LlmResponse {
     const root = asRecord(payload);
 
     // A prompt blocked before generation has no candidates at all, only a
@@ -385,15 +426,16 @@ export class GoogleProvider implements LlmProvider {
     const feedback = asRecord(root['promptFeedback']);
     const blockReason = feedback['blockReason'];
     if (typeof blockReason === 'string') {
-      throw new LlmError('safety', `Gemini blocked the prompt (${blockReason}).`);
+      throw new LlmError('safety', `${serviceName} blocked the prompt (${blockReason}).`);
     }
 
     const candidates = root['candidates'];
     const candidate = asRecord(Array.isArray(candidates) ? candidates[0] : undefined);
-    const rawFinish = typeof candidate['finishReason'] === 'string' ? candidate['finishReason'] : '';
+    const rawFinish =
+      typeof candidate['finishReason'] === 'string' ? candidate['finishReason'] : '';
 
     if (rawFinish === 'SAFETY' || rawFinish === 'PROHIBITED_CONTENT' || rawFinish === 'BLOCKLIST') {
-      throw new LlmError('safety', `Gemini stopped generating (${rawFinish}).`);
+      throw new LlmError('safety', `${serviceName} stopped generating (${rawFinish}).`);
     }
 
     const parts = asRecord(candidate['content'])['parts'];
@@ -418,9 +460,7 @@ export class GoogleProvider implements LlmProvider {
             id: `call_${index}`,
             // Control functions are passed through unchanged; only real tool
             // names carry the dot-to-underscore encoding that needs reversing.
-            name: CONTROL_FUNCTIONS.has(call['name'])
-              ? call['name']
-              : decodeToolName(call['name']),
+            name: CONTROL_FUNCTIONS.has(call['name']) ? call['name'] : decodeToolName(call['name']),
             input: call['args'] ?? {},
           });
         }
@@ -428,7 +468,10 @@ export class GoogleProvider implements LlmProvider {
     }
 
     if (texts.length === 0 && toolCalls.length === 0 && rawFinish !== 'MAX_TOKENS') {
-      throw new LlmError('malformed_response', 'Gemini returned neither text nor a tool call.');
+      throw new LlmError(
+        'malformed_response',
+        `${serviceName} returned neither text nor a tool call.`,
+      );
     }
 
     const usage = asRecord(root['usageMetadata']);
@@ -512,15 +555,94 @@ function wrapResponse(value: unknown): Record<string, unknown> {
 // Error classification
 // ---------------------------------------------------------------------------
 
-function classifyHttp(status: number, payload: unknown, rawText: string): LlmError {
+function classifyHttp(
+  status: number,
+  payload: unknown,
+  rawText: string,
+  serviceName = 'Google Gemini',
+): LlmError {
   const error = asRecord(asRecord(payload)['error']);
   const message =
     typeof error['message'] === 'string' && error['message'] !== ''
       ? error['message']
       : rawText.slice(0, 300) || `HTTP ${status}`;
   const googleStatus = typeof error['status'] === 'string' ? error['status'] : '';
+  const code = typeof error['code'] === 'string' ? error['code'] : '';
+  const isFreeModel = serviceName === 'FreeModel';
 
-  if (status === 401 || status === 403) return new LlmError('auth', message, { status });
+  if (
+    code === 'telegram_verification_required' ||
+    code === 'invalid_api_key' ||
+    code === 'key_expired' ||
+    code === 'user_not_found' ||
+    code === 'insufficient_scope' ||
+    code === 'key_paused' ||
+    code === 'account_banned'
+  ) {
+    return new LlmError('auth', message, { status, providerCode: code });
+  }
+
+  if (code === 'model_not_found' || code === 'model_not_available') {
+    return new LlmError('model_not_found', message, { status, providerCode: code });
+  }
+
+  if (
+    code === 'rate_limit_exceeded' ||
+    code === 'account_rate_limit_exceeded' ||
+    code === 'too_many_concurrent' ||
+    code === 'free_tpm_limit' ||
+    code === 'upstream_capacity_exhausted'
+  ) {
+    return new LlmError('rate_limit', message, { status, providerCode: code });
+  }
+
+  if (
+    code === 'model_temporarily_unavailable' ||
+    code === 'model_under_maintenance' ||
+    code === 'service_under_maintenance' ||
+    code === 'free_tokens_paused' ||
+    code === 'no_upstream_capacity' ||
+    code === 'upstream_node_overloaded' ||
+    code === 'engine_capacity_exceeded'
+  ) {
+    return new LlmError('server', message, { status, providerCode: code });
+  }
+
+  // Some FreeModel gateway errors carry the exhausted allowance only in the
+  // message text. Preserve that specific cause even when the response omits its
+  // machine-readable code, so the user is not told to change models needlessly.
+  if (
+    isFreeModel &&
+    status === 402 &&
+    /free\s+[^.]{0,40}tokens?\s+(?:are\s+)?used up|tokens?\s+(?:are\s+)?(?:exhausted|depleted)/i.test(
+      message,
+    )
+  ) {
+    return new LlmError('quota', message, { status, providerCode: 'tokens_exhausted' });
+  }
+
+  if (
+    status === 402 ||
+    [
+      'tokens_exhausted',
+      'prompt_exceeds_quota',
+      'key_token_limit_reached',
+      'key_spend_limit_reached',
+    ].includes(code) ||
+    (status === 403 && code === 'upgrade_required')
+  ) {
+    return new LlmError('quota', message, {
+      status,
+      ...(code ? { providerCode: code } : isFreeModel ? { providerCode: 'model_or_account_quota' } : {}),
+    });
+  }
+
+  if (status === 401 || status === 403) {
+    return new LlmError('auth', message, {
+      status,
+      ...(code ? { providerCode: code } : isFreeModel ? { providerCode: 'permission_denied' } : {}),
+    });
+  }
 
   if (status === 400) {
     // Google returns 400 for both "your key is invalid" and "your schema is
@@ -530,23 +652,30 @@ function classifyHttp(status: number, payload: unknown, rawText: string): LlmErr
     return new LlmError('bad_request', message, { status });
   }
 
-  if (status === 404) return new LlmError('model_not_found', message, { status });
+  if (status === 404) {
+    return new LlmError('model_not_found', message, { status, ...(code ? { providerCode: code } : {}) });
+  }
 
   if (status === 429 || googleStatus === 'RESOURCE_EXHAUSTED') {
     // Two very different conditions share this status. Being rate limited is
     // temporary and worth retrying; having no entitlement to the model never
     // resolves on its own, and retrying it just burns the user's time.
     if (/not have access|does not have|billing|not entitled|limit: 0|free tier/i.test(message)) {
-      return new LlmError('quota', message, { status });
+      return new LlmError('quota', message, {
+        status,
+        ...(isFreeModel ? { providerCode: 'model_or_account_quota' } : {}),
+      });
     }
     return new LlmError('rate_limit', message, { status });
   }
 
-  if (status >= 500) return new LlmError('server', message, { status });
-  return new LlmError('server', message, { status });
+  if (status >= 500) {
+    return new LlmError('server', message, { status, ...(code ? { providerCode: code } : {}) });
+  }
+  return new LlmError('server', message, { status, ...(code ? { providerCode: code } : {}) });
 }
 
-function classifyThrown(cause: unknown, callerSignal: AbortSignal): LlmError {
+function classifyThrown(cause: unknown, callerSignal: AbortSignal, serviceName: string): LlmError {
   if (cause instanceof LlmError) return cause;
 
   const name = cause instanceof Error ? cause.name : '';
@@ -556,11 +685,11 @@ function classifyThrown(cause: unknown, callerSignal: AbortSignal): LlmError {
     // emergency stop as a provider timeout.
     return callerSignal.aborted
       ? new LlmError('cancelled', 'The request was cancelled.', { cause })
-      : new LlmError('timeout', 'The request to Gemini timed out.', { cause });
+      : new LlmError('timeout', `The request to ${serviceName} timed out.`, { cause });
   }
 
   const message = cause instanceof Error ? cause.message : String(cause);
-  return new LlmError('network', `Could not reach Gemini: ${message}`, { cause });
+  return new LlmError('network', `Could not reach ${serviceName}: ${message}`, { cause });
 }
 
 /** Exponential backoff with jitter, abortable. */

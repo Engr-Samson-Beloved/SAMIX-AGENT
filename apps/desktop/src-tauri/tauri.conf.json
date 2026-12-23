@@ -6,25 +6,28 @@
   "build": {
     "beforeDevCommand": "pnpm dev:vite",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "pnpm build:vite",
+    "beforeBuildCommand": "node ../../scripts/prepare-tauri-build.mjs",
     "frontendDist": "../dist"
   },
   "app": {
     "withGlobalTauri": false,
+    "macOSPrivateApi": true,
     "windows": [
       {
         "title": "SAMIX Agent",
         "label": "main",
-        "width": 460,
-        "height": 720,
-        "minWidth": 380,
-        "minHeight": 520,
-        "resizable": true,
-        "center": true,
-        "decorations": true,
-        "transparent": false,
-        "visible": false,
-        "skipTaskbar": false
+        "width": 124,
+        "height": 228,
+        "minWidth": 112,
+        "minHeight": 196,
+        "resizable": false,
+        "center": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "shadow": false,
+        "visible": true,
+        "skipTaskbar": true
       }
     ],
     "security": {
@@ -38,15 +41,24 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": "all",
+    "macOS": {
+      "signingIdentity": "-",
+      "files": {
+        "Helpers/SamixAccessibility.app": "target/runtime-resources/mac/SamixAccessibility.app",
+        "Helpers/SamixVoice.app": "target/runtime-resources/mac/SamixVoice.app"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
+      "icons/icon.png",
       "icons/icon.ico"
     ],
     "resources": {
-      "../../../packages/core/dist": "core"
+      "target/runtime-resources/core": "core",
+      "target/runtime-resources/node": "node"
     },
     "windows": {
       "nsis": {

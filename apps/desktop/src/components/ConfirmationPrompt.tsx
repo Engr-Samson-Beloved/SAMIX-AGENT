@@ -16,6 +16,7 @@ export function ConfirmationPrompt({
   request: ConfirmationRequest;
   onRespond: (approved: boolean, approveRemainingInTask: boolean) => void;
 }): React.JSX.Element {
+  const providerDataRequest = request.tool === 'llm.shareComputerContext';
   return (
     <section className="confirm" role="alertdialog" aria-labelledby="confirm-effect">
       <p className="confirm__permission">{request.permission.toUpperCase()}</p>
@@ -37,13 +38,15 @@ export function ConfirmationPrompt({
 
       <div className="confirm__actions">
         <button className="button" onClick={() => onRespond(true, false)} autoFocus>
-          Approve
+          {providerDataRequest ? 'Allow for this task' : 'Approve'}
         </button>
-        <button className="button button--ghost" onClick={() => onRespond(true, true)}>
-          Approve rest of task
-        </button>
+        {!providerDataRequest && (
+          <button className="button button--ghost" onClick={() => onRespond(true, true)}>
+            Approve rest of task
+          </button>
+        )}
         <button className="button button--danger" onClick={() => onRespond(false, false)}>
-          Decline
+          {providerDataRequest ? 'Keep it local' : 'Decline'}
         </button>
       </div>
     </section>

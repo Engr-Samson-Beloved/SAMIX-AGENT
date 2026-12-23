@@ -30,7 +30,7 @@ describe('first run', () => {
 
     const config = store.get();
     assert.equal(config.automation.mode, 'controlled');
-    assert.equal(config.schemaVersion, 1);
+    assert.equal(config.schemaVersion, 2);
     assert.equal(config.hotkey, 'CmdOrControl+Shift+Space');
   });
 
@@ -83,6 +83,55 @@ describe('resilience', () => {
       future,
       'the newer file must survive so a re-upgrade restores the settings',
     );
+  });
+});
+
+describe('configuration migrations', () => {
+  it('replaces retired FreeModel fast and vision defaults but keeps the planner', () => {
+    const config = defaultConfig();
+    const file = path.join(dir, 'config.json');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        ...config,
+        schemaVersion: 1,
+        llm: {
+          ...config.llm,
+          provider: 'freemodel',
+          plannerModel: 'gpt-6.2-astra',
+          fastModel: 'deepseek-v4.1-flash-1017',
+          visionModel: 'deepseek-v4.1-flash-1017',
+        },
+      }),
+    );
+
+    const migrated = load().get();
+    assert.equal(migrated.schemaVersion, 2);
+    assert.equal(migrated.llm.plannerModel, 'gpt-6.2-astra');
+    assert.equal(migrated.llm.fastModel, 'glm-5.3-flash');
+    assert.equal(migrated.llm.visionModel, 'gpt-6.2-astra');
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).schemaVersion, 2);
+  });
+
+  it('preserves custom FreeModel model IDs during migration', () => {
+    const config = defaultConfig();
+    fs.writeFileSync(
+      path.join(dir, 'config.json'),
+      JSON.stringify({
+        ...config,
+        schemaVersion: 1,
+        llm: {
+          ...config.llm,
+          provider: 'freemodel',
+          fastModel: 'custom-fast-model',
+          visionModel: 'custom-vision-model',
+        },
+      }),
+    );
+
+    const migrated = load().get();
+    assert.equal(migrated.llm.fastModel, 'custom-fast-model');
+    assert.equal(migrated.llm.visionModel, 'custom-vision-model');
   });
 });
 

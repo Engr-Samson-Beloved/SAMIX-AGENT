@@ -1,7 +1,7 @@
 [package]
 name = "samix-agent"
 version = "0.1.0"
-description = "SAMIX Agent - local autonomous computer agent"
+description = "SAMIX Agent - local autonomous computer agent for macOS and Windows"
 authors = ["SamixTech"]
 edition = "2021"
 rust-version = "1.77"
@@ -14,12 +14,16 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dunce = "1"
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
 
 [profile.release]
 # A local utility that sits in the tray: optimise for size and startup, and

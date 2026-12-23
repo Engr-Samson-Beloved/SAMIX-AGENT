@@ -26,6 +26,7 @@ const base = { at: z.string().datetime() };
 export const AgentEventSchema = z.discriminatedUnion('type', [
   // ---- lifecycle -------------------------------------------------------
   z.object({ ...base, type: z.literal('agent.started'), status: AgentStatusSchema }),
+  z.object({ ...base, type: z.literal('agent.pause.changed'), stopped: z.boolean() }),
   z.object({ ...base, type: z.literal('agent.stopping'), reason: z.string() }),
   z.object({
     ...base,
@@ -56,6 +57,8 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     text: z.string(),
     durationMs: z.number(),
   }),
+  z.object({ ...base, type: z.literal('agent.transcription.cancelled') }),
+  z.object({ ...base, type: z.literal('agent.transcription.failed'), message: z.string() }),
 
   // ---- reasoning -------------------------------------------------------
   z.object({ ...base, type: z.literal('agent.thinking'), note: z.string().optional() }),

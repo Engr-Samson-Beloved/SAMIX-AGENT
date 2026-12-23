@@ -1,4 +1,5 @@
 import type { Logger } from '../observability/logger.js';
+import { classifyInstruction } from '../ai/model-router.js';
 import type {
   ContinueRequest,
   PlanRequest,
@@ -7,6 +8,21 @@ import type {
   RecoveryRequest,
   SummaryRequest,
 } from './planner.js';
+
+const RESULT_LOOKUP_TOOLS = new Set([
+  'app.list',
+  'process.list',
+  'window.list',
+  'screen.getActiveWindow',
+  'desktop.snapshot',
+  'desktop.findElement',
+  'filesystem.listDirectory',
+  'filesystem.search',
+  'browser.search',
+  'project.detect',
+]);
+
+const ACTION_INTENT = /^(open|launch|start|close|quit|exit)\b/i;
 
 /**
  * Chooses between the LLM planner and the deterministic one, per turn.
@@ -24,7 +40,7 @@ import type {
  *    which reads as broken rather than as unconfigured.
  *
  * Deciding per turn is also simply more correct: the user can paste a key into
- * Settings and have the very next instruction be planned by Gemini, with no
+ * Settings and have the very next instruction use the selected provider, with no
  * restart. Equally, if the key is removed the agent degrades to rule-based
  * behaviour instead of failing.
  *
@@ -35,64 +51,115 @@ import type {
  * worse than one that says so (spec §93).
  */
 export class HybridPlanner implements Planner {
-  readonly name: string;
-
   constructor(
     private readonly deps: {
       readonly llm: Planner;
       readonly fallback: Planner;
       /** Resolves true when an API key is configured. Consulted every turn. */
       readonly hasCredentials: () => Promise<boolean>;
+      /** Confident local rules can still serve simple requests when a provider is down. */
+      readonly tryDeterministic?: (request: PlanRequest) => Promise<PlanResult | undefined>;
       readonly logger: Logger;
     },
-  ) {
-    this.name = `${deps.llm.name}, falling back to ${deps.fallback.name}`;
+  ) {}
+
+  private readonly deterministicTasks = new Set<string>();
+
+  get name(): string {
+    return `${this.deps.llm.name}, falling back to ${this.deps.fallback.name}`;
   }
 
   async plan(request: PlanRequest): Promise<PlanResult> {
-    return (await this.active()).plan(request);
+    // Keep clear local operations useful when the hosted model is rate limited,
+    // out of quota, or offline. Complex instructions still go to the selected
+    // model and retain its precise failure message.
+    // The agent only runs one task at a time. Clearing stale markers here also
+    // covers tasks cancelled before their reporting stage.
+    this.deterministicTasks.clear();
+    const local = await this.deps.tryDeterministic?.(request);
+    if (local) {
+      if (local.kind === 'steps' || local.kind === 'propose') {
+        this.deterministicTasks.add(request.task.id);
+      }
+      this.deps.logger.info('using deterministic planning for a recognized request');
+      return local;
+    }
+    const active = await this.active();
+    if ('credentialError' in active) return { kind: 'reply', message: active.credentialError };
+    return active.planner.plan(request);
   }
 
   async recover(request: RecoveryRequest): Promise<PlanResult> {
-    const planner = await this.active();
-    if (!planner.recover) {
+    if (this.deterministicTasks.has(request.task.id)) {
+      return (
+        (await this.deps.fallback.recover?.(request)) ?? {
+          kind: 'give-up',
+          reason: 'No recovery strategy is available.',
+        }
+      );
+    }
+    const active = await this.active();
+    if ('credentialError' in active) return { kind: 'give-up', reason: active.credentialError };
+    if (!active.planner.recover) {
       return { kind: 'give-up', reason: 'No recovery strategy is available.' };
     }
-    return planner.recover(request);
+    return active.planner.recover(request);
+  }
+
+  shouldContinue(request: ContinueRequest): boolean {
+    if (this.deterministicTasks.has(request.task.id)) return false;
+
+    const verdict = classifyInstruction(request.task.instruction, request.history.length);
+    if (!verdict.simple) return true;
+
+    // A simple search/list request can report the results it just gathered.
+    // An open/close request may have used a lookup as an intermediate step, so
+    // it still needs a model turn to choose the concrete follow-up action.
+    return (
+      ACTION_INTENT.test(request.task.instruction.trim()) &&
+      request.completedSteps.some((step) => RESULT_LOOKUP_TOOLS.has(step.tool))
+    );
   }
 
   async continue(request: ContinueRequest): Promise<PlanResult> {
-    const planner = await this.active();
-    if (!planner.continue) {
+    if (this.deterministicTasks.has(request.task.id)) {
+      return this.deps.fallback.continue?.(request) ?? { kind: 'reply', message: '' };
+    }
+    const active = await this.active();
+    if ('credentialError' in active) return { kind: 'reply', message: active.credentialError };
+    if (!active.planner.continue) {
       // The deterministic planner has no basis for this, and "reply" is what
       // tells the orchestrator to stop asking and move straight to reporting
       // what already succeeded — never a failure, since nothing here failed.
       return { kind: 'reply', message: '' };
     }
-    return planner.continue(request);
+    return active.planner.continue(request);
   }
 
   async summarise(request: SummaryRequest): Promise<string | undefined> {
-    const planner = await this.active();
+    if (this.deterministicTasks.delete(request.task.id)) {
+      return this.deps.fallback.summarise?.(request);
+    }
+    const active = await this.active();
+    if ('credentialError' in active) return undefined;
     // `undefined` means "nothing better than the mechanical summary", which is
     // exactly right for the deterministic planner — it has no way to read tool
     // results back into prose.
-    return planner.summarise?.(request);
+    return active.planner.summarise?.(request);
   }
 
-  private async active(): Promise<Planner> {
-    let available = false;
+  private async active(): Promise<{ planner: Planner } | { credentialError: string }> {
     try {
-      available = await this.deps.hasCredentials();
+      if (await this.deps.hasCredentials()) return { planner: this.deps.llm };
     } catch (cause) {
-      // A secret store that throws must not take the agent down with it; the
-      // deterministic planner still does useful work.
       this.deps.logger.warn('could not read LLM credentials', { error: String(cause) });
+      return {
+        credentialError:
+          'SAMIX could not read the saved AI provider credential. Check Settings → AI planning and test the connection; simple local commands still work.',
+      };
     }
 
-    if (available) return this.deps.llm;
-
     this.deps.logger.info('no LLM credentials configured; using the deterministic planner');
-    return this.deps.fallback;
+    return { planner: this.deps.fallback };
   }
 }

@@ -117,7 +117,10 @@ export class Scheduler {
   ): Promise<{ outcome: 'completed' | 'failed' | 'cancelled'; summary: string }> {
     return new Promise((resolve) => {
       let settled = false;
-      const finish = (result: { outcome: 'completed' | 'failed' | 'cancelled'; summary: string }): void => {
+      const finish = (result: {
+        outcome: 'completed' | 'failed' | 'cancelled';
+        summary: string;
+      }): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -128,10 +131,18 @@ export class Scheduler {
       };
 
       const timer = setTimeout(() => {
-        this.log.warn('gave up waiting for a scheduled task to finish', { taskId, afterMs: this.maxWaitMs });
+        this.log.warn('gave up waiting for a scheduled task to finish', {
+          taskId,
+          afterMs: this.maxWaitMs,
+        });
         finish({ outcome: 'failed', summary: 'The task did not report a result in time.' });
       }, this.maxWaitMs);
-      timer.unref?.();
+
+      // Do not unref this backstop. The returned promise depends on it to
+      // settle, and an unref'ed timer may let Node finish an otherwise-idle
+      // process with the scheduled run still pending. The polling interval is
+      // unref'ed because it is background work; this timeout is foreground
+      // completion work for a task that has already been submitted.
 
       const offCompleted = this.deps.bus.on('task.completed', (event) => {
         if (event.taskId === taskId) finish({ outcome: 'completed', summary: event.summary });

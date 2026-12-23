@@ -1,8 +1,14 @@
 import { z } from 'zod';
 import type { AgentMode, AppConfig } from '@samix/shared';
 import { ASK_USER_FUNCTION, CONTROL_FUNCTIONS, PROPOSE_ACTION_FUNCTION } from '../ai/google.js';
-import type { ModelRouter } from '../ai/model-router.js';
-import { LlmError, type LlmMessage, type LlmProvider, type LlmResponse, type LlmToolCall } from '../ai/types.js';
+import { classifyInstruction, type ModelRouter } from '../ai/model-router.js';
+import {
+  LlmError,
+  type LlmMessage,
+  type LlmProvider,
+  type LlmResponse,
+  type LlmToolCall,
+} from '../ai/types.js';
 import type { Logger } from '../observability/logger.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import { describeReferents } from './context.js';
@@ -55,8 +61,19 @@ export interface LlmPlannerDeps {
   readonly registry: ToolRegistry;
   readonly config: () => AppConfig;
   readonly logger: Logger;
+  /** User approval gate for computer-derived observations sent to a hosted model. */
+  readonly authorizeDataTransfer?: (request: ProviderDataTransferRequest) => Promise<boolean>;
   /** Injected in tests so prompts are reproducible. */
   readonly now?: () => Date;
+}
+
+export interface ProviderDataTransferRequest {
+  readonly taskId: string;
+  readonly phase: 'plan' | 'recover' | 'continue' | 'summarise';
+  readonly provider: string;
+  readonly model: string;
+  /** Content categories only; never includes the observations themselves. */
+  readonly sources: readonly string[];
 }
 
 /** One repair attempt. Two would mostly buy a slower way to reach the same wall. */
@@ -66,12 +83,23 @@ const MAX_REPAIR_ATTEMPTS = 1;
 const CHARS_PER_TOKEN = 4;
 
 export class LlmPlanner implements Planner {
-  readonly name: string;
   private readonly now: () => Date;
+  private readonly dataTransferDecisions = new Map<
+    string,
+    { readonly provider: string; readonly approved: boolean; readonly at: number }
+  >();
 
   constructor(private readonly deps: LlmPlannerDeps) {
-    this.name = `${deps.provider.name} (LLM)`;
     this.now = deps.now ?? ((): Date => new Date());
+  }
+
+  get name(): string {
+    return `${this.deps.provider.name} (LLM)`;
+  }
+
+  /** Forget task-scoped provider consent decisions during a local data purge. */
+  clearDataTransferDecisions(): void {
+    this.dataTransferDecisions.clear();
   }
 
   // -------------------------------------------------------------------------
@@ -81,6 +109,7 @@ export class LlmPlanner implements Planner {
   async plan(request: PlanRequest): Promise<PlanResult> {
     const config = this.deps.config();
     const tools = this.deps.registry.toLlmSchemas(request.mode);
+    const verdict = classifyInstruction(request.task.instruction, request.history.length);
     const route = this.deps.router.select({
       kind: 'plan',
       instruction: request.task.instruction,
@@ -88,10 +117,15 @@ export class LlmPlanner implements Planner {
     });
 
     const messages: LlmMessage[] = [
-      ...toConversationMessages(request.history),
+      ...(verdict.useConversationHistory ? toConversationMessages(request.history) : []),
       { role: 'user', text: request.task.instruction },
     ];
-    const system = this.buildSystemPrompt(request.mode, 'plan', request.referents);
+    const system = this.buildSystemPrompt(
+      request.mode,
+      'plan',
+      request.referents,
+      request.task.resumedFromTaskId,
+    );
 
     const budget = this.checkContextBudget(system, messages, tools, config);
     if (budget) return budget;
@@ -102,7 +136,18 @@ export class LlmPlanner implements Planner {
       tools: tools.length,
     });
 
-    return this.converse({ request, messages, system, route, tools, config, phase: 'plan' });
+    return this.converse({
+      request,
+      messages,
+      system,
+      route,
+      tools,
+      config,
+      phase: 'plan',
+      dataSources: verdict.useConversationHistory
+        ? this.dataSources(request.history.flatMap((turn) => turn.tools))
+        : [],
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -127,6 +172,7 @@ export class LlmPlanner implements Planner {
       },
       {
         role: 'tool',
+        callId: 'failed',
         name: request.failedStep.tool,
         result: {
           success: false,
@@ -144,15 +190,32 @@ export class LlmPlanner implements Planner {
       },
     ];
 
-    const system = this.buildSystemPrompt(request.mode, 'recover', request.referents);
+    const system = this.buildSystemPrompt(
+      request.mode,
+      'recover',
+      request.referents,
+      request.task.resumedFromTaskId,
+    );
     const budget = this.checkContextBudget(system, messages, tools, config);
     if (budget) {
-      return { kind: 'give-up', reason: budget.kind === 'reply' ? budget.message : 'Context budget exceeded.' };
+      return {
+        kind: 'give-up',
+        reason: budget.kind === 'reply' ? budget.message : 'Context budget exceeded.',
+      };
     }
 
     this.deps.logger.debug('recovering', { model: route.model, code: request.error.code });
 
-    return this.converse({ request, messages, system, route, tools, config, phase: 'recover' });
+    return this.converse({
+      request,
+      messages,
+      system,
+      route,
+      tools,
+      config,
+      phase: 'recover',
+      dataSources: this.dataSources([request.failedStep.tool]),
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -162,6 +225,7 @@ export class LlmPlanner implements Planner {
   async continue(request: ContinueRequest): Promise<PlanResult> {
     const config = this.deps.config();
     const tools = this.deps.registry.toLlmSchemas(request.mode);
+    const verdict = classifyInstruction(request.task.instruction, request.history.length);
     const route = this.deps.router.select({
       kind: 'plan',
       instruction: request.task.instruction,
@@ -174,7 +238,7 @@ export class LlmPlanner implements Planner {
     // happens next: `summarise()` asks for prose, this asks for either more
     // calls or prose, so the loop can keep going.
     const messages: LlmMessage[] = [
-      ...toConversationMessages(request.history),
+      ...(verdict.useConversationHistory ? toConversationMessages(request.history) : []),
       { role: 'user', text: request.task.instruction },
     ];
     for (const step of request.completedSteps) {
@@ -184,6 +248,7 @@ export class LlmPlanner implements Planner {
       });
       messages.push({
         role: 'tool',
+        callId: step.id,
         name: step.tool,
         result: step.result?.data ?? { ok: true },
       });
@@ -201,7 +266,12 @@ export class LlmPlanner implements Planner {
         `the user from these results, so do not compose that here.`,
     });
 
-    const system = this.buildSystemPrompt(request.mode, 'continue', request.referents);
+    const system = this.buildSystemPrompt(
+      request.mode,
+      'continue',
+      request.referents,
+      request.task.resumedFromTaskId,
+    );
     const budget = this.checkContextBudget(system, messages, tools, config);
     if (budget) return budget;
 
@@ -212,7 +282,16 @@ export class LlmPlanner implements Planner {
       completedSteps: request.completedSteps.length,
     });
 
-    return this.converse({ request, messages, system, route, tools, config, phase: 'continue' });
+    return this.converse({
+      request,
+      messages,
+      system,
+      route,
+      tools,
+      config,
+      phase: 'continue',
+      dataSources: this.dataSources(request.completedSteps.map((step) => step.tool)),
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -233,7 +312,10 @@ export class LlmPlanner implements Planner {
    */
   async summarise(request: SummaryRequest): Promise<string | undefined> {
     const steps = request.task.steps.filter((step) => step.status === 'succeeded');
-    if (steps.length === 0) return undefined;
+    if (steps.length === 0) {
+      this.dataTransferDecisions.delete(request.task.id);
+      return undefined;
+    }
 
     const messages: LlmMessage[] = [{ role: 'user', text: request.task.instruction }];
     for (const step of steps) {
@@ -243,6 +325,7 @@ export class LlmPlanner implements Planner {
       });
       messages.push({
         role: 'tool',
+        callId: step.id,
         name: step.tool,
         result: step.result?.data ?? { ok: true },
       });
@@ -256,6 +339,18 @@ export class LlmPlanner implements Planner {
     // of facts already gathered, and it sits between the user and the answer —
     // so latency here is felt directly.
     const route = this.deps.router.select({ kind: 'summarise' });
+
+    if (
+      !(await this.authorizeDataTransfer({
+        taskId: request.task.id,
+        phase: 'summarise',
+        model: route.model,
+        sources: this.dataSources(steps.map((step) => step.tool)),
+      }))
+    ) {
+      this.dataTransferDecisions.delete(request.task.id);
+      return undefined;
+    }
 
     try {
       const response = await this.deps.provider.generate({
@@ -302,6 +397,98 @@ export class LlmPlanner implements Planner {
       // summary stands.
       this.deps.logger.warn('could not write a summary', { error: String(cause) });
       return undefined;
+    } finally {
+      this.dataTransferDecisions.delete(request.task.id);
+    }
+  }
+
+  private dataSources(toolNames: readonly string[]): string[] {
+    const sources = new Set<string>();
+    for (const name of toolNames) {
+      const tool = this.deps.registry.get(name);
+      const isUserDataTool =
+        name.startsWith('desktop.') ||
+        name.startsWith('window.') ||
+        name.startsWith('screen.') ||
+        name.startsWith('browser.') ||
+        name.startsWith('filesystem.') ||
+        name.startsWith('code.') ||
+        name.startsWith('project.') ||
+        name.startsWith('git.') ||
+        name.startsWith('calendar.') ||
+        name.startsWith('mail.') ||
+        name.startsWith('contacts.') ||
+        name.startsWith('whatsapp.') ||
+        tool?.permission === 'read';
+      if (!isUserDataTool) continue;
+
+      if (name.startsWith('desktop.')) sources.add('screen controls and visible text');
+      else if (name.startsWith('window.') || name.startsWith('screen.')) {
+        sources.add('window titles and active-window details');
+      } else if (name.startsWith('browser.')) sources.add('browser page data');
+      else if (name.startsWith('filesystem.')) sources.add('file names, paths, or contents');
+      else if (name.startsWith('code.') || name.startsWith('project.') || name.startsWith('git.')) {
+        sources.add('project files or source code');
+      } else if (
+        name.startsWith('calendar.') ||
+        name.startsWith('mail.') ||
+        name.startsWith('contacts.') ||
+        name.startsWith('whatsapp.')
+      ) {
+        sources.add('personal communications or contact details');
+      } else sources.add('computer information');
+    }
+    return [...sources];
+  }
+
+  private async authorizeDataTransfer(request: {
+    readonly taskId: string;
+    readonly phase: ProviderDataTransferRequest['phase'];
+    readonly model: string;
+    readonly sources: readonly string[];
+  }): Promise<boolean> {
+    if (request.sources.length === 0 || this.deps.provider.id === 'local') return true;
+
+    const existing = this.dataTransferDecisions.get(request.taskId);
+    if (
+      existing &&
+      Date.now() - existing.at < 30 * 60_000 &&
+      existing.provider === this.deps.provider.name
+    ) {
+      return existing.approved;
+    }
+
+    if (!this.deps.authorizeDataTransfer) {
+      this.deps.logger.warn('blocked hosted-model data transfer without a consent gate', {
+        provider: this.deps.provider.name,
+        phase: request.phase,
+        sourceCount: request.sources.length,
+      });
+      return false;
+    }
+
+    const approved = await this.deps.authorizeDataTransfer({
+      ...request,
+      provider: this.deps.provider.name,
+    });
+    this.dataTransferDecisions.set(request.taskId, {
+      provider: this.deps.provider.name,
+      approved,
+      at: Date.now(),
+    });
+    this.pruneDataTransferDecisions();
+    return approved;
+  }
+
+  private pruneDataTransferDecisions(): void {
+    const cutoff = Date.now() - 30 * 60_000;
+    for (const [taskId, decision] of this.dataTransferDecisions) {
+      if (decision.at < cutoff) this.dataTransferDecisions.delete(taskId);
+    }
+    while (this.dataTransferDecisions.size > 64) {
+      const oldest = this.dataTransferDecisions.keys().next();
+      if (oldest.done) break;
+      this.dataTransferDecisions.delete(oldest.value);
     }
   }
 
@@ -317,9 +504,25 @@ export class LlmPlanner implements Planner {
     tools: ReturnType<ToolRegistry['toLlmSchemas']>;
     config: AppConfig;
     phase: 'plan' | 'recover' | 'continue';
+    dataSources: readonly string[];
   }): Promise<PlanResult> {
     const { request, system, route, tools, phase } = args;
     const messages = [...args.messages];
+
+    if (
+      !(await this.authorizeDataTransfer({
+        taskId: request.task.id,
+        phase,
+        model: route.model,
+        sources: args.dataSources,
+      }))
+    ) {
+      return {
+        kind: 'give-up',
+        reason:
+          'I did not send the computer data to the hosted AI provider. Approve this task’s data-sharing request if you want me to continue.',
+      };
+    }
 
     for (let attempt = 0; attempt <= MAX_REPAIR_ATTEMPTS; attempt++) {
       let response: LlmResponse;
@@ -371,7 +574,10 @@ export class LlmPlanner implements Planner {
         // A malformed clarification still means "I need to ask" — falling
         // through to execute the other calls would act on the ambiguity the
         // model just flagged.
-        return { kind: 'clarify', question: 'Could you rephrase that? I was not sure what you meant.' };
+        return {
+          kind: 'clarify',
+          question: 'Could you rephrase that? I was not sure what you meant.',
+        };
       }
 
       // ---- the model wants to offer rather than act -------------------------
@@ -386,7 +592,8 @@ export class LlmPlanner implements Planner {
         // not going to act this turn anyway, so its prose is the honest outcome.
         return {
           kind: 'reply',
-          message: response.text.trim() || 'I have a suggestion, but I could not phrase it as an action.',
+          message:
+            response.text.trim() || 'I have a suggestion, but I could not phrase it as an action.',
         };
       }
 
@@ -538,6 +745,7 @@ export class LlmPlanner implements Planner {
     mode: AgentMode,
     phase: 'plan' | 'recover' | 'continue',
     referents: PlanRequest['referents'] = {},
+    resumedFromTaskId?: string,
   ): string {
     const tools = this.deps.registry.describe(mode);
     const now = this.now();
@@ -554,7 +762,7 @@ export class LlmPlanner implements Planner {
       .join('\n');
 
     return [
-      `You are the planner inside SAMIX Agent, which automates a Windows computer for its owner.`,
+      `You are the planner inside SAMIX Agent, which automates the owner's local computer.`,
       ``,
       `Your only job is to decide which tools to call. You never perform actions yourself — a separate`,
       `execution layer runs each call, checks that it actually worked, and asks the user to confirm`,
@@ -570,6 +778,12 @@ export class LlmPlanner implements Planner {
       `  local time: ${now.toISOString()}`,
       `  platform:   ${process.platform}`,
       `  agent mode: ${mode}`,
+      ...(resumedFromTaskId
+        ? [
+            `  recovery:   resuming interrupted task ${resumedFromTaskId}`,
+            `  Treat earlier read-only results as stale. Re-observe current machine state before acting.`,
+          ]
+        : []),
       ...(observed
         ? [
             ``,
@@ -606,6 +820,14 @@ export class LlmPlanner implements Planner {
       `8. "This window", "this app" and "the current window" mean whatever the user is looking at on`,
       `   their own screen — never this agent's own window. Read the active window with a tool rather`,
       `   than assuming.`,
+      ...(this.deps.registry.has('desktop.snapshot')
+        ? [
+            `   A remembered app or focused window identifies a target, but it is not a current view of its`,
+            `   controls. Before clicking, typing or reading an app's UI, take a fresh desktop.snapshot for`,
+            `   that window. If context includes its handle, pass it to the snapshot. Use only the element`,
+            `   refs and tree hash the fresh snapshot returns.`,
+          ]
+        : []),
       `9. Use ${PROPOSE_ACTION_FUNCTION} when you want to suggest something the user has not asked for`,
       `   yet, rather than describing the suggestion in prose. Prose offers are forgotten; a proposal`,
       `   is remembered, so "yes, do that" next turn runs exactly what you offered. Never use it for`,
@@ -642,9 +864,7 @@ export class LlmPlanner implements Planner {
     config: AppConfig,
   ): { kind: 'reply'; message: string } | undefined {
     const characters =
-      system.length +
-      JSON.stringify(messages).length +
-      JSON.stringify(tools).length;
+      system.length + JSON.stringify(messages).length + JSON.stringify(tools).length;
     const estimate = Math.ceil(characters / CHARS_PER_TOKEN);
 
     if (estimate <= config.llm.maxContextTokens) return undefined;

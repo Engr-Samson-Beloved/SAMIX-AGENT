@@ -53,7 +53,12 @@ import {
 } from './desktop/tools.js';
 import type { DesktopSidecar } from './desktop/sidecar.js';
 import { createCodeEditTool, createCodeReadTool, createCodeSearchTool } from './code/tools.js';
-import { createGitBranchTool, createGitDiffTool, createGitLogTool, createGitStatusTool } from './git/tools.js';
+import {
+  createGitBranchTool,
+  createGitDiffTool,
+  createGitLogTool,
+  createGitStatusTool,
+} from './git/tools.js';
 import { createProjectDetectTool, createProjectOpenTool } from './project/tools.js';
 import {
   createSchedulerCreateTool,
@@ -72,7 +77,12 @@ export type { AgentStatusReport, StatusProvider } from './system/get-status.js';
 
 export { AppRegistry, discoverApps, isLaunchable, NEVER_LAUNCHABLE } from './apps/app-registry.js';
 export type { AppKind, DiscoveredApp } from './apps/app-registry.js';
-export { closeProcess, isProcessRunning, isValidImageName, listProcesses } from './windows/processes.js';
+export {
+  closeProcess,
+  isProcessRunning,
+  isValidImageName,
+  listProcesses,
+} from './windows/processes.js';
 export type { RunningProcess } from './windows/processes.js';
 export {
   getActiveWindow,
@@ -140,16 +150,13 @@ export interface ToolRegistryDeps {
   /** Injectable so tests never start a browser. */
   readonly browser?: BrowserSession;
   /**
-   * How the window tools reach `user32`. Defaults to the PowerShell path, which
-   * is what makes the desktop sidecar optional rather than required: the runtime
-   * substitutes a sidecar-backed implementation when one can be started, and
-   * these four tools cannot tell the difference.
+   * Native window automation. Defaults to the PowerShell implementation on
+   * Windows; the runtime substitutes the sidecar on supported platforms.
    */
   readonly windows?: WindowAutomation;
   /**
-   * The desktop control sidecar. When absent the four element tools are not
-   * registered at all, rather than registered and failing: a capability the
-   * planner never hears about is one it cannot try to use.
+   * Desktop provider. Element tools are registered only when this provider
+   * reports that it implements accessible element operations.
    */
   readonly desktop?: DesktopSidecar;
   /**
@@ -251,7 +258,9 @@ export function createToolRegistry(deps: ToolRegistryDeps): ToolSet {
     erase(createWindowCloseTool(apps, referents, uia) as unknown as AgentTool<never, never>),
 
     // --- Phase 10: developer tools, DEVELOPER mode only -----------------------
-    erase(createTerminalExecuteTool(deps.commandPolicy, policy) as unknown as AgentTool<never, never>),
+    erase(
+      createTerminalExecuteTool(deps.commandPolicy, policy) as unknown as AgentTool<never, never>,
+    ),
     erase(createGitStatusTool(policy) as unknown as AgentTool<never, never>),
     erase(createGitDiffTool(policy) as unknown as AgentTool<never, never>),
     erase(createGitLogTool(policy) as unknown as AgentTool<never, never>),
@@ -268,25 +277,41 @@ export function createToolRegistry(deps: ToolRegistryDeps): ToolSet {
     erase(createSchedulerDeleteTool(deps.schedulerStore) as unknown as AgentTool<never, never>),
   ]);
 
-  // --- Phase 7: the controls inside those windows --------------------------
-  // Registered only when a sidecar exists. `DesktopContext` is what makes the
+  // --- Phase 7: semantic controls inside those windows ---------------------
+  // Registered only when the current provider supports accessibility elements.
+  // The Mac helper supports snapshots, search, press/toggle and setValue. Raw
+  // mouse/keyboard input remains separately gated until it has a native Stop
+  // path that can release every held key or button.
+  // `DesktopContext` is what makes the
   // permission engine able to answer "which application, and what does the
   // button say?" synchronously — see context.ts.
   if (deps.desktop) {
     const context = new DesktopContext();
-    registry.registerAll([
-      erase(createDesktopSnapshotTool(deps.desktop, context) as unknown as AgentTool<never, never>),
-      erase(
-        createDesktopFindElementTool(deps.desktop, context) as unknown as AgentTool<never, never>,
-      ),
-      erase(createDesktopInvokeTool(deps.desktop, context) as unknown as AgentTool<never, never>),
-      erase(createDesktopSetValueTool(deps.desktop, context) as unknown as AgentTool<never, never>),
+    if (deps.desktop.supportsElementActions()) {
+      registry.registerAll([
+        erase(
+          createDesktopSnapshotTool(deps.desktop, context) as unknown as AgentTool<never, never>,
+        ),
+        erase(
+          createDesktopFindElementTool(deps.desktop, context) as unknown as AgentTool<never, never>,
+        ),
+        erase(createDesktopInvokeTool(deps.desktop, context) as unknown as AgentTool<never, never>),
+        erase(
+          createDesktopSetValueTool(deps.desktop, context) as unknown as AgentTool<never, never>,
+        ),
+      ]);
+    }
 
-      // --- Phase 7 step 4: synthetic mouse and keyboard, last resort --------
-      erase(createDesktopClickTool(deps.desktop, context) as unknown as AgentTool<never, never>),
-      erase(createDesktopTypeTool(deps.desktop, context) as unknown as AgentTool<never, never>),
-      erase(createDesktopPressKeyTool(deps.desktop, context) as unknown as AgentTool<never, never>),
-    ]);
+    if (deps.desktop.supportsSyntheticInput()) {
+      // --- Phase 7 step 4: synthetic mouse and keyboard, last resort ----------
+      registry.registerAll([
+        erase(createDesktopClickTool(deps.desktop, context) as unknown as AgentTool<never, never>),
+        erase(createDesktopTypeTool(deps.desktop, context) as unknown as AgentTool<never, never>),
+        erase(
+          createDesktopPressKeyTool(deps.desktop, context) as unknown as AgentTool<never, never>,
+        ),
+      ]);
+    }
   }
 
   return { registry, browser };

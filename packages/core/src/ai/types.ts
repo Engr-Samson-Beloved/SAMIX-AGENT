@@ -60,7 +60,7 @@ export type LlmMessage =
   | { readonly role: 'user'; readonly text: string }
   | { readonly role: 'model'; readonly text?: string; readonly toolCalls?: readonly LlmToolCall[] }
   /** The outcome of a tool the model asked for, fed back so it can continue. */
-  | { readonly role: 'tool'; readonly name: string; readonly result: unknown };
+  | { readonly role: 'tool'; readonly callId?: string; readonly name: string; readonly result: unknown };
 
 export type FinishReason = 'stop' | 'max_tokens' | 'safety' | 'other';
 
@@ -149,13 +149,19 @@ const RETRYABLE: ReadonlySet<LlmErrorKind> = new Set<LlmErrorKind>([
 export class LlmError extends Error {
   readonly kind: LlmErrorKind;
   readonly status: number | undefined;
+  readonly providerCode: string | undefined;
   readonly retryable: boolean;
 
-  constructor(kind: LlmErrorKind, message: string, options: { status?: number; cause?: unknown } = {}) {
+  constructor(
+    kind: LlmErrorKind,
+    message: string,
+    options: { status?: number; providerCode?: string; cause?: unknown } = {},
+  ) {
     super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = 'LlmError';
     this.kind = kind;
     this.status = options.status;
+    this.providerCode = options.providerCode;
     this.retryable = RETRYABLE.has(kind);
   }
 
@@ -169,8 +175,44 @@ export class LlmError extends Error {
   userMessage(): string {
     switch (this.kind) {
       case 'auth':
+        if (this.providerCode === 'telegram_verification_required') {
+          return 'FreeModel needs its one-time Telegram verification. Complete it in the FreeModel dashboard, then test the connection again.';
+        }
+        if (this.providerCode === 'insufficient_scope') {
+          return 'This FreeModel key lacks inference access. Create a key with the inference scope, save it in SAMIX, then test the connection again.';
+        }
+        if (this.providerCode === 'key_paused') {
+          return 'This FreeModel key is paused. Resume it in the FreeModel dashboard, then test the connection again.';
+        }
+        if (this.providerCode === 'account_banned') {
+          return 'FreeModel has blocked this account. Check its dashboard or contact FreeModel support.';
+        }
+        if (this.providerCode === 'key_expired') {
+          return 'This FreeModel key has expired. Create and save a replacement key in Settings → AI planning.';
+        }
+        if (this.providerCode === 'permission_denied') {
+          return 'FreeModel denied this request. Check that the key has inference access, the account is verified, and the selected model is available to the account.';
+        }
         return 'The AI provider rejected the API key. Check it in Settings.';
       case 'quota':
+        if (this.providerCode === 'tokens_exhausted') {
+          return 'FreeModel has run out of tokens for this cycle. Wait for the next reset or add tokens in FreeModel; the saved key and SAMIX connection are working.';
+        }
+        if (this.providerCode === 'prompt_exceeds_quota') {
+          return 'This request is larger than the remaining FreeModel balance. Shorten it or add tokens in FreeModel.';
+        }
+        if (this.providerCode === 'key_token_limit_reached') {
+          return 'This FreeModel key has reached its token limit. Raise the limit in FreeModel or select another key.';
+        }
+        if (this.providerCode === 'key_spend_limit_reached') {
+          return 'This FreeModel key has reached its spend limit. Raise the limit in FreeModel or select another key.';
+        }
+        if (this.providerCode === 'upgrade_required' || this.providerCode === 'plan_tokens_used') {
+          return 'This FreeModel model needs a paid plan. Choose a free model in Settings or add a plan in FreeModel.';
+        }
+        if (this.providerCode === 'model_or_account_quota') {
+          return 'FreeModel refused this model request because of model access or remaining-token limits. Check Dashboard → Usage and the model plan, then test the connection in Settings → AI planning.';
+        }
         return 'This API key is not entitled to that model, or its quota is exhausted.';
       case 'rate_limit':
         return 'The AI provider is rate limiting requests. Try again shortly.';

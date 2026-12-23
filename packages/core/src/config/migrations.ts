@@ -8,22 +8,33 @@ import { CONFIG_SCHEMA_VERSION } from '@samix/shared';
  * never typed `AppConfig`, because the whole point is that the shape being
  * migrated is an OLD shape that no current type describes.
  *
- * Phase 1 ships schemaVersion 1, so this table is empty. It exists now so that
- * the very first shape change has an obvious home and nobody is tempted to add
- * ad-hoc fixups inside the loader.
+ * Migrations remain small and explicit so a new provider default never
+ * silently overwrites a user's custom model selection.
  */
 
 export type ConfigMigration = (input: Record<string, unknown>) => Record<string, unknown>;
 
 export const MIGRATIONS: Readonly<Record<number, ConfigMigration>> = {
-  // Example of the intended shape, for whoever writes migration 1 → 2:
-  //
-  // 1: (input) => ({
-  //   ...input,
-  //   schemaVersion: 2,
-  //   voice: { ...(input['voice'] as object), newField: 'default' },
-  // }),
+  1: (input) => {
+    const currentLlm = asRecord(input['llm']);
+    const llm = { ...currentLlm };
+    if (llm['provider'] === 'freemodel') {
+      if (llm['fastModel'] === 'deepseek-v4.1-flash-1017') {
+        llm['fastModel'] = 'glm-5.3-flash';
+      }
+      if (llm['visionModel'] === 'deepseek-v4.1-flash-1017') {
+        llm['visionModel'] = 'gpt-6.2-astra';
+      }
+    }
+    return { ...input, schemaVersion: 2, ...(input['llm'] === undefined ? {} : { llm }) };
+  },
 };
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
 
 export interface MigrationOutcome {
   readonly data: Record<string, unknown>;

@@ -3,16 +3,14 @@ import { CREDENTIAL_SERVICE } from '@samix/shared';
 /**
  * Secret storage seam (spec §38).
  *
- * ## Status: interface only in Phase 1 — read this before using it
+ * ## Storage boundary
  *
- * Phase 1 has no secrets to store. The first real secret is the LLM API key in
- * Phase 3. What exists here is the *seam*, so that when Phase 3 arrives there is
- * an obvious correct place to put the key and no temptation to reach for
- * `process.env` or a JSON file.
+ * The Node sidecar keeps a process-local copy for provider requests. The native
+ * host owns durable storage in the platform credential manager and synchronises
+ * the value through a small, typed IPC surface.
  *
- * The production implementation will be the Windows Credential Manager, reached
- * through the Rust host (which already owns native concerns in our topology —
- * see ADR-0001) via two additional IPC methods. Deliberately NOT done here:
+ * The production store is reached through the Rust host (which already owns
+ * native concerns in our topology — see ADR-0001). Deliberately not done here:
  *
  *  - A Node native module (`keytar` is unmaintained; `@napi-rs/keyring` would be
  *    a new native dependency for a capability nothing yet consumes).
@@ -21,16 +19,12 @@ import { CREDENTIAL_SERVICE } from '@samix/shared';
  *    shell-out to the *secrets* path, of all places, would undercut that even
  *    with fixed arguments.
  *
- * Until then `EphemeralSecretStore` is the only implementation and it is
- * explicitly non-persistent, so no code can accidentally come to depend on
- * insecure at-rest storage that we would then have to migrate away from.
+ * `EphemeralSecretStore` remains useful for the development bridge and tests;
+ * packaged credentials use the native system store.
  */
 
 export type SecretKey =
-  | 'google.apiKey'
-  | 'anthropic.apiKey'
-  | 'openai.apiKey'
-  | 'elevenlabs.apiKey';
+  'google.apiKey' | 'freemodel.apiKey' | 'anthropic.apiKey' | 'openai.apiKey' | 'elevenlabs.apiKey';
 
 export interface SecretStore {
   /** Returns undefined when the secret has never been set. */
@@ -96,6 +90,7 @@ export class EphemeralSecretStore implements SecretStore {
 export class DevEnvSecretStore extends EphemeralSecretStore {
   private static readonly ENV_KEYS: Readonly<Record<SecretKey, string>> = {
     'google.apiKey': 'GEMINI_API_KEY',
+    'freemodel.apiKey': 'FREEMODEL_API_KEY',
     'anthropic.apiKey': 'ANTHROPIC_API_KEY',
     'openai.apiKey': 'OPENAI_API_KEY',
     'elevenlabs.apiKey': 'ELEVENLABS_API_KEY',
@@ -104,7 +99,10 @@ export class DevEnvSecretStore extends EphemeralSecretStore {
   constructor() {
     super();
     if (process.env['NODE_ENV'] === 'production') return;
-    for (const [key, envName] of Object.entries(DevEnvSecretStore.ENV_KEYS) as [SecretKey, string][]) {
+    for (const [key, envName] of Object.entries(DevEnvSecretStore.ENV_KEYS) as [
+      SecretKey,
+      string,
+    ][]) {
       const value = process.env[envName];
       if (value && value.trim() !== '') void this.set(key, value);
     }

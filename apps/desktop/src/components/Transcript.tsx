@@ -12,7 +12,12 @@ export function Transcript({ entries }: { entries: TranscriptEntry[] }): React.J
   if (entries.length === 0) {
     return (
       <section className="transcript transcript--empty">
-        <p className="muted">Ask about this computer, or about the agent&rsquo;s status.</p>
+        <div className="transcript__welcome">
+          <strong>Ask SAMIX anything about this Mac.</strong>
+          <span className="muted">
+            Questions, app actions and timed instructions all start here.
+          </span>
+        </div>
       </section>
     );
   }

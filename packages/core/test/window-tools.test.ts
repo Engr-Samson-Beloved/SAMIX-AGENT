@@ -54,7 +54,10 @@ function win(patch: Partial<WindowInfo> & { handle: number; title: string }): Wi
 }
 
 /** A desktop, in z-order: first entry is the window in front. */
-function desktop(windows: WindowInfo[], overrides: Partial<WindowAutomation> = {}): {
+function desktop(
+  windows: WindowInfo[],
+  overrides: Partial<WindowAutomation> = {},
+): {
   uia: WindowAutomation;
   focused: number[];
   closed: number[];
@@ -210,6 +213,95 @@ describe('falling back to what the agent last touched', () => {
 
     assert.equal(result.success, false);
     assert.match(result.error?.message ?? '', /no ordinary windows open/i);
+  });
+});
+
+describe('window focus after launch', () => {
+  test('waits briefly for a known app to create its first window', async () => {
+    const calculator: DiscoveredApp = {
+      id: 'calculator',
+      displayName: 'Calculator',
+      executablePath: '/System/Applications/Calculator.app',
+      processPath: '/System/Applications/Calculator.app',
+      imageName: 'Calculator',
+      kind: 'utility',
+      aliases: [],
+    };
+    const target = win({ handle: 23, title: 'Calculator', processName: 'Calculator' });
+    let listCalls = 0;
+    const { uia, focused } = desktop([], {
+      list: () => {
+        listCalls += 1;
+        return Promise.resolve(listCalls < 3 ? [] : [target]);
+      },
+      focus: (handle) => {
+        focused.push(handle);
+        return Promise.resolve({ focused: true, active: target });
+      },
+    });
+    const registry = new AppRegistry(() => Promise.resolve([...fakeApps, calculator]));
+    // `delay()` intentionally unrefs its timer in production so background
+    // polling never keeps shutdown alive. Keep this test process alive while
+    // the two simulated appearance intervals run.
+    const keepAlive = setTimeout(() => undefined, 800);
+
+    try {
+      const result = await createWindowFocusTool(registry, () => ({}), uia).execute(
+        { app: 'Calculator' },
+        ctx,
+      );
+
+      assert.equal(result.success, true);
+      assert.equal(result.data?.handle, 23);
+      assert.equal(listCalls, 3);
+      assert.deepEqual(focused, [23]);
+    } finally {
+      clearTimeout(keepAlive);
+    }
+  });
+
+  test('reports a refused focus without claiming that the window is active', async () => {
+    const target = win({ handle: 24, title: 'Calculator', processName: 'Calculator' });
+    const { uia } = desktop([target], { active: () => Promise.resolve(undefined) });
+    const tool = createWindowFocusTool(apps(), () => ({}), uia);
+    const input = { handle: 24 };
+    const result = await tool.execute(input, ctx);
+    const verified = await tool.verify!(input, result, ctx);
+
+    assert.equal(verified.status, 'unverified');
+    assert.match(verified.detail, /Asked the system to bring "Calculator" forward/);
+    assert.doesNotMatch(verified.detail, /Windows/);
+  });
+
+  test('cancels the wait promptly when SAMIX is stopped', async () => {
+    const calculator: DiscoveredApp = {
+      id: 'calculator',
+      displayName: 'Calculator',
+      executablePath: '/System/Applications/Calculator.app',
+      processPath: '/System/Applications/Calculator.app',
+      imageName: 'Calculator',
+      kind: 'utility',
+      aliases: [],
+    };
+    const controller = new AbortController();
+    const { uia } = desktop([], { list: () => Promise.resolve([]) });
+    const registry = new AppRegistry(() => Promise.resolve([...fakeApps, calculator]));
+    const tool = createWindowFocusTool(registry, () => ({}), uia);
+    const stop = setTimeout(() => controller.abort(new DOMException('Stopped.', 'AbortError')), 25);
+    const startedAt = Date.now();
+
+    try {
+      await assert.rejects(
+        tool.execute({ app: 'Calculator' }, { ...ctx, signal: controller.signal }),
+        (error: unknown) => {
+          assert.equal((error as Error).name, 'AbortError');
+          return true;
+        },
+      );
+      assert.ok(Date.now() - startedAt < 400, 'Stop must interrupt the 150ms polling wait');
+    } finally {
+      clearTimeout(stop);
+    }
   });
 });
 

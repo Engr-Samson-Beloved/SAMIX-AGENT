@@ -1,22 +1,29 @@
 # SAMIX Agent
 
-A local-first autonomous computer agent for Windows. You speak or type an
-instruction; the agent plans it, executes real operations through explicit
+A local-first autonomous computer agent for macOS and Windows. You speak or type
+an instruction; the agent plans it, executes real operations through explicit
 tools, **verifies that they actually happened**, and reports what it did.
 
-> **Status: Phases 1, 3, 4, 5, 6, 10 and 12 (scheduling) complete; Phase 7
-> mostly.** The runtime, safety model and verification pipeline are built and
-> tested (Phase 1); the agent plans with Google Gemini through a real
-> observe-then-act loop, not a single blind turn (Phase 3); and it acts on the
-> machine through 46 tools — files, applications, processes, a real browser it
-> can *read* as well as drive, the windows on your desktop and the controls
-> inside them, its own project's toolchain, git and source code (DEVELOPER
-> mode), and now recurring or one-off **schedules that run an instruction
-> unattended** (Phases 4–7, 10, 12). Still missing: voice (Phase 2), typing
-> into web forms (Phase 6), a screenshot/vision fallback (Phase 7), messaging
-> (Phase 8), memory that survives a restart (Phase 9), and local/offline
-> models (the rest of Phase 12).
-> Start here: **[docs/USING-SAMIX.md](docs/USING-SAMIX.md)**.
+> **Status: Core workflow and planning phases are implemented; desktop control
+> is platform-specific.** The runtime, safety model and verification pipeline
+> are built and tested (Phase 1); the agent plans with Google Gemini or the
+> selectable FreeModel provider through a real observe-then-act loop, not a
+> single blind turn (Phase 3); and it acts on the machine through 46 tools —
+> files, applications, processes, a real browser it can _read_ as well as drive,
+> the windows on your desktop and the controls inside them, its own project's
+> toolchain, git and source code (DEVELOPER mode), and now recurring or one-off
+> **schedules that run an instruction unattended** (Phases 4–7, 10, 12). Still
+> missing: voice, safe interrupted-task continuation, typing into web forms
+> (Phase 6), a screenshot/vision fallback (Phase 7), messaging (Phase 8), saved
+> preferences and richer memory (Phase 9), and local/offline models (the rest of
+> Phase 12). On macOS, the packaged app includes native application discovery
+> and launch plus a window-access helper. The Mac shell uses a transparent,
+> always-on-top fog launcher at the screen edge and runs as a menu-bar
+> accessory. Packaged macOS builds can register SAMIX as a login item through
+> Apple's ServiceManagement API (macOS 13+). A post-change GUI startup check and
+> real Accessibility actions still need validation in an unlocked session. Start
+> here: **[docs/USING-SAMIX.md](docs/USING-SAMIX.md)**. See
+> **[docs/MAC-IPHONE-ARCHITECTURE.md](docs/MAC-IPHONE-ARCHITECTURE.md)**.
 
 ---
 
@@ -44,23 +51,25 @@ Why this split: [ADR-0001](docs/ADR-0001-runtime-topology.md).
 
 ### Packages
 
-| Package | Purpose |
-| --- | --- |
+| Package           | Purpose                                                                                              |
+| ----------------- | ---------------------------------------------------------------------------------------------------- |
 | `packages/shared` | Contracts: tool schema, agent types, event union, IPC protocol, config schema. No runtime behaviour. |
-| `packages/core` | The agent runtime. Runs as the sidecar. |
-| `apps/desktop` | Tauri shell (Rust) + React console. |
+| `packages/core`   | The agent runtime. Runs as the sidecar.                                                              |
+| `apps/desktop`    | Tauri shell (Rust) + React console.                                                                  |
 
 ---
 
 ## Prerequisites
 
-| Requirement | Notes |
-| --- | --- |
-| Node ≥ 20.11 | Node 24 recommended; the test suite uses native TypeScript type stripping. |
-| pnpm ≥ 10 | `npm i -g pnpm` |
-| Rust + Cargo | `winget install Rustlang.Rustup` — needed only for the desktop shell. |
-| MSVC C++ Build Tools + Windows SDK | `winget install Microsoft.VisualStudio.2022.BuildTools` with the **Desktop development with C++** workload. |
-| WebView2 Runtime | Preinstalled on Windows 11. |
+| Requirement                | Notes                                                                                  |
+| -------------------------- | -------------------------------------------------------------------------------------- |
+| macOS 13+ or Windows 10/11 | Required for the packaged desktop app. Login Items support requires macOS 13 or newer. |
+| Node ≥ 20.11               | Needed when building or running from source; packaged desktop builds include Node.     |
+| pnpm ≥ 10                  | Needed when building from source (`npm i -g pnpm`).                                    |
+| Rust + Cargo               | Needed for the native desktop shell.                                                   |
+| Xcode Command Line Tools   | Needed to build the native macOS shell and Accessibility helper.                       |
+| MSVC Build Tools + SDK     | Needed for Windows desktop builds (`Desktop development with C++`).                    |
+| WebView2 Runtime           | Preinstalled on Windows 11.                                                            |
 
 Check everything at once:
 
@@ -72,10 +81,10 @@ pnpm check:prereqs
 
 ## Getting started
 
-```powershell
+```sh
 pnpm install
 pnpm build:packages     # compile shared + core
-pnpm test               # 183 tests
+pnpm test               # 524 core tests
 ```
 
 ### Configure the LLM
@@ -87,17 +96,37 @@ file at the repository root:
 GEMINI_API_KEY=AIza...
 ```
 
-`.env` is gitignored, and `DevEnvSecretStore` — the only thing that reads it —
-refuses to activate when `NODE_ENV=production`, so a packaged build cannot pick
-up a stray environment variable. Persistent storage in the Windows Credential
-Manager is tracked in `TODO.md`.
+`.env` is gitignored, and `DevEnvSecretStore` refuses to activate when
+`NODE_ENV=production`. For the packaged desktop app, enter the key in **Settings
+→ AI planning**. Submitting the FreeModel field uses the key for the current
+session and keeps it in memory until SAMIX quits. **Save in Keychain** is
+optional and may ask macOS for the login Keychain password. SAMIX does not write
+the key to `config.json`.
+
+FreeModel is also selectable in **Settings → AI planning**. Its optional saved
+key uses a separate system credential-store entry. For a synthetic tool-call
+check, set `FREEMODEL_API_KEY` and select that provider:
+
+```powershell
+$env:FREEMODEL_API_KEY = 'fm_...'
+$env:SAMIX_LLM_PROVIDER = 'freemodel'
+pnpm check:llm
+```
+
+FreeModel sends your instruction and the tool results needed for planning to its
+hosted service and the selected model provider. Those results can include file
+text, screenshots, contact names or message content. Desktop actions and saved
+task history stay on this Mac. Clearing SAMIX history cannot recall data already
+sent. The current starting pair is GPT-6.2 Astra for planning and vision and
+GLM-5.3 Flash for fast turns. The latest synthetic tool-call probe measured
+4.58s and 2.57s respectively; it did not test broad task quality.
 
 Without a key the agent still runs: it falls back to the deterministic Phase 1
 planner, and the `llm` subsystem reports `unavailable` in `/status`.
 
 ```powershell
 pnpm check:gemini       # does the key work, and which models can it call?
-pnpm check:llm          # drive real instructions through the whole loop
+pnpm check:llm          # synthetic tool-call check; sends no host data
 ```
 
 ### Run the agent without the desktop shell
@@ -108,7 +137,8 @@ Fastest loop, and it needs no Rust. Starts the core with a loopback bridge:
 pnpm dev:core
 ```
 
-It prints a bridge URL and a bearer token. Put them in `apps/desktop/.env.local`:
+It prints a bridge URL and a bearer token. Put them in
+`apps/desktop/.env.local`:
 
 ```
 VITE_SAMIX_DEV_BRIDGE=http://127.0.0.1:8787
@@ -145,20 +175,20 @@ pnpm tauri build        # produces an NSIS installer
 pnpm repl
 ```
 
-| Say | What happens |
-| --- | --- |
-| `What OS and CPU is this computer running?` | `system.getInfo` → verified → *"…Windows 11 Home on an Intel Core i7-4800MQ."* |
-| `What are my 3 most recently modified files in Downloads?` | `filesystem.search` → answered from the real result |
-| `Search for the weather in Lagos` | opens it in your real browser **and reads the results back**, so it can answer |
-| `What does that page say?` | `browser.extractText` → answered from the page that is open |
-| `What window am I looking at?` | the window in front on *your* desktop — never the agent's own |
-| `Yes, do that then` | runs exactly what it offered last turn, without re-planning it |
-| `Delete the thing I mentioned earlier.` | asks which thing — it does **not** guess a file |
+| Say                                                        | What happens                                                                   |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `What OS and CPU is this computer running?`                | `system.getInfo` → verified → _"…Windows 11 Home on an Intel Core i7-4800MQ."_ |
+| `What are my 3 most recently modified files in Downloads?` | `filesystem.search` → answered from the real result                            |
+| `Search for the weather in Lagos`                          | opens it in your real browser **and reads the results back**, so it can answer |
+| `What does that page say?`                                 | `browser.extractText` → answered from the page that is open                    |
+| `What window am I looking at?`                             | the window in front on _your_ desktop — never the agent's own                  |
+| `Yes, do that then`                                        | runs exactly what it offered last turn, without re-planning it                 |
+| `Delete the thing I mentioned earlier.`                    | asks which thing — it does **not** guess a file                                |
 
 Every call the model proposes is re-validated against the registry, the current
 mode and the tool's real input schema before anything runs
 ([ADR-0005](docs/ADR-0005-llm-layer.md)). Full walkthrough, including what it
-*cannot* do yet: **[docs/USING-SAMIX.md](docs/USING-SAMIX.md)**.
+_cannot_ do yet: **[docs/USING-SAMIX.md](docs/USING-SAMIX.md)**.
 
 ---
 
@@ -188,7 +218,7 @@ execute with timeout → VERIFY → audit → report
 - **Audit trail** records every tool execution including blocked and declined
   ones, separately from diagnostics, never level-filtered.
 - **No unrestricted shell.** There is no `exec` IPC method and no
-  `invokeTool(name, args)` — the UI submits *instructions*, and only the planner
+  `invokeTool(name, args)` — the UI submits _instructions_, and only the planner
   chooses tools. ([ADR-0003](docs/ADR-0003-ipc-protocol.md))
 
 ---
@@ -243,11 +273,11 @@ Tests use Node's built-in runner (`node --test`) against the compiled output in
 
 ## Roadmap
 
-Phase 1 ✅ Foundation · Phase 2 Voice · Phase 3 ✅ LLM · Phase 4 ✅ Filesystem ·
+Phase 1 ✅ Foundation · Phase 2 ◐ macOS push-to-talk · Phase 3 ✅ LLM · Phase 4 ✅ Filesystem ·
 Phase 5 ✅ Applications · Phase 6 ✅ Browser · Phase 7 ✅ UI automation (screen
-capture/vision fallback pending) · Phase 8 WhatsApp · Phase 9 Memory ·
-Phase 10 ✅ Developer tools · Phase 11 Vision ·
-Phase 12 ✅ Scheduling (local models/offline pending)
+capture/vision fallback pending) · Phase 8 WhatsApp · Phase 9 Memory · Phase 10
+✅ Developer tools · Phase 11 Vision · Phase 12 ✅ Scheduling (local
+models/offline pending)
 
 Full detail in [`TODO.md`](TODO.md).
 

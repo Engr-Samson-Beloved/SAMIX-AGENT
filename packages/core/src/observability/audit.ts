@@ -53,10 +53,32 @@ export class AuditTrail {
     this.stream = undefined;
   }
 
+  /** Remove the live audit file after its writer has flushed, then resume it. */
+  async clear(): Promise<void> {
+    const stream = this.stream;
+    this.stream = undefined;
+    if (stream && !stream.destroyed && !stream.writableFinished) {
+      const finished = new Promise<void>((resolve, reject) => {
+        stream.once('finish', resolve);
+        stream.once('error', reject);
+      });
+      stream.end();
+      try {
+        await finished;
+      } catch (cause) {
+        if (this.enabled) this.open();
+        throw cause;
+      }
+    }
+    fs.rmSync(this.auditFile, { force: true });
+    if (this.enabled) this.open();
+  }
+
   private open(): void {
     try {
       fs.mkdirSync(path.dirname(this.auditFile), { recursive: true });
-      this.stream = fs.createWriteStream(this.auditFile, { flags: 'a' });
+      if (fs.existsSync(this.auditFile)) fs.chmodSync(this.auditFile, 0o600);
+      this.stream = fs.createWriteStream(this.auditFile, { flags: 'a', mode: 0o600 });
       this.stream.on('error', (error) => {
         process.stderr.write(`[audit] stream error: ${String(error)}\n`);
         this.stream = undefined;

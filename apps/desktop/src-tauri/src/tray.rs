@@ -7,9 +7,7 @@
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Runtime};
-
-use crate::sidecar::Sidecar;
+use tauri::{AppHandle, Manager, PhysicalPosition, Runtime};
 
 pub const TRAY_ID: &str = "samix-tray";
 
@@ -40,7 +38,11 @@ pub fn create<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     )?;
 
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(app.default_window_icon().cloned().expect("bundled window icon"))
+        .icon(
+            app.default_window_icon()
+                .cloned()
+                .expect("bundled window icon"),
+        )
         .tooltip("SAMIX Agent — idle")
         .menu(&menu)
         // Left-click toggles the window; the menu stays on right-click only.
@@ -49,15 +51,8 @@ pub fn create<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             "open" => show_window(app),
             "settings" => focus_route(app, "settings"),
             "logs" => focus_route(app, "logs"),
-            "stop" => {
-                if let Some(sidecar) = app.try_state::<Sidecar>() {
-                    let _ = sidecar.request("agent.emergencyStop".into(), serde_json::json!({}));
-                }
-            }
+            "stop" => crate::request_stop(app),
             "quit" => {
-                if let Some(sidecar) = app.try_state::<Sidecar>() {
-                    sidecar.stop();
-                }
                 app.exit(0);
             }
             _ => {}
@@ -94,10 +89,35 @@ pub fn set_state<R: Runtime>(app: &AppHandle<R>, state: &str) {
 
 pub fn show_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        align_window_right(&window);
+        if let Err(error) = window.show() {
+            eprintln!("[host] could not show SAMIX window: {error}");
+            return;
+        }
+        if let Err(error) = window.unminimize() {
+            eprintln!("[host] could not unminimize SAMIX window: {error}");
+        }
+        if let Err(error) = window.set_focus() {
+            eprintln!("[host] could not focus SAMIX window: {error}");
+        }
+    } else {
+        eprintln!("[host] SAMIX main window was not available when asked to show it");
     }
+}
+
+/// Keep the ambient launcher aligned to the right edge of the primary display.
+pub fn align_window_right<R: Runtime>(window: &tauri::WebviewWindow<R>) {
+    let Ok(Some(monitor)) = window.primary_monitor() else {
+        return;
+    };
+    let Ok(size) = window.outer_size() else {
+        return;
+    };
+    let work = monitor.work_area();
+    let edge_margin = (12.0 * monitor.scale_factor()).round() as i32;
+    let x = work.position.x + work.size.width as i32 - size.width as i32 - edge_margin;
+    let y = work.position.y + (work.size.height as i32 - size.height as i32) / 2;
+    let _ = window.set_position(PhysicalPosition::new(x, y));
 }
 
 fn toggle_window<R: Runtime>(app: &AppHandle<R>) {

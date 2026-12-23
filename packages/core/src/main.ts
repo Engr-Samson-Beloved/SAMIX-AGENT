@@ -14,21 +14,29 @@
 import { RpcRouter } from './rpc/router.js';
 import { createRuntime } from './runtime.js';
 import { DevHttpTransport } from './transport/dev-http.js';
+import { PhoneGateway } from './transport/phone-gateway.js';
 import { StdioTransport } from './transport/stdio.js';
 
 interface CliOptions {
   devBridge: boolean;
   port: number;
   dataDir: string | undefined;
+  nativeCredentialStore: boolean;
 }
 
 function parseArgs(argv: readonly string[]): CliOptions {
-  const options: CliOptions = { devBridge: false, port: 8787, dataDir: undefined };
+  const options: CliOptions = {
+    devBridge: false,
+    port: 8787,
+    dataDir: undefined,
+    nativeCredentialStore: false,
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--dev-bridge') options.devBridge = true;
     else if (arg === '--port') options.port = Number(argv[++i] ?? options.port);
     else if (arg === '--data-dir') options.dataDir = argv[++i];
+    else if (arg === '--native-credential-store') options.nativeCredentialStore = true;
   }
   return options;
 }
@@ -38,11 +46,18 @@ async function main(): Promise<void> {
 
   const runtime = createRuntime({
     ...(options.dataDir ? { dataDir: options.dataDir } : {}),
+    nativeCredentialStore: options.nativeCredentialStore,
     // In dev-bridge mode there is no host reading stdout, so mirroring logs to
     // stderr is what makes the process observable in a terminal.
     ...(options.devBridge ? { logToStderr: true } : {}),
   });
   const router = new RpcRouter(runtime);
+  const phoneGateway = new PhoneGateway({
+    runtime,
+    router,
+    dataFile: runtime.paths.phoneDevicesFile,
+  });
+  router.attachPhoneGateway(phoneGateway);
 
   let devBridge: DevHttpTransport | undefined;
   let shuttingDown = false;
@@ -56,6 +71,7 @@ async function main(): Promise<void> {
     runtime.log.info('shutting down', { reason });
     stdio.close();
     void devBridge?.stop();
+    void phoneGateway.stop();
     runtime.shutdown();
     // Give pending writes a moment to flush before exiting.
     setTimeout(() => process.exit(0), 100).unref?.();
@@ -88,6 +104,7 @@ async function main(): Promise<void> {
     } catch {
       // Nothing useful left to do; prioritise exiting.
     }
+    void phoneGateway.stop();
     runtime.shutdown();
     setTimeout(() => process.exit(1), 100).unref?.();
   });

@@ -10,7 +10,7 @@ export const APP_DIR_NAME = 'SamixAgent';
 export const APP_NAME = 'SAMIX Agent';
 
 /** Bumped whenever the persisted config shape changes; drives migrations. */
-export const CONFIG_SCHEMA_VERSION = 1;
+export const CONFIG_SCHEMA_VERSION = 2;
 
 /** Bumped on any breaking change to the sidecar IPC protocol (ADR-0003). */
 export const IPC_PROTOCOL_VERSION = 1;

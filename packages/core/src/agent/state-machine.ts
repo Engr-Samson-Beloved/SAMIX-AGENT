@@ -32,20 +32,43 @@ const TRANSITIONS: Readonly<Record<AgentState, readonly AgentState[]>> = {
 
   // Blocked on the human. Only the user's answer moves this forward, so there is
   // no timeout edge here by design (spec §94: "the system must pause").
-  awaiting_confirmation: ['executing', 'cancelled', 'failed', 'completed'],
+  awaiting_confirmation: [
+    'planning',
+    'executing',
+    'verifying',
+    'recovering',
+    'cancelled',
+    'failed',
+    'completed',
+  ],
 
-  executing: ['observing', 'verifying', 'awaiting_confirmation', 'recovering', 'cancelled', 'failed'],
+  executing: [
+    'observing',
+    'verifying',
+    'awaiting_confirmation',
+    'recovering',
+    'cancelled',
+    'failed',
+  ],
 
   // Collect the post-action world state that verification will judge.
   observing: ['verifying', 'recovering', 'cancelled', 'failed'],
 
   // Verification decides: next step, re-plan, or done. Spec §29 makes this
   // unavoidable — there is no edge from `executing` straight to `completed`.
-  verifying: ['executing', 'planning', 'recovering', 'completed', 'failed', 'cancelled'],
+  verifying: [
+    'executing',
+    'planning',
+    'recovering',
+    'awaiting_confirmation',
+    'completed',
+    'failed',
+    'cancelled',
+  ],
 
   // Bounded retry/re-plan (spec §30). Cannot reach `completed` directly: a
   // recovered task must be re-verified before it may claim success.
-  recovering: ['planning', 'executing', 'failed', 'cancelled'],
+  recovering: ['planning', 'executing', 'awaiting_confirmation', 'failed', 'cancelled'],
 
   // Terminal states. Only `idle` follows, when the next task begins.
   completed: ['idle'],

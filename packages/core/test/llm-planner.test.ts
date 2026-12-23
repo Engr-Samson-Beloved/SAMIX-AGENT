@@ -8,12 +8,14 @@ import {
   LlmError,
   LlmPlanner,
   ModelRouter,
+  RuleBasedPlanner,
   ToolRegistry,
   classifyInstruction,
   nullLogger,
   type LlmProvider,
   type LlmRequest,
   type LlmResponse,
+  type ContinueRequest,
   type PlanRequest,
   type RecoveryRequest,
 } from '../dist/index.js';
@@ -59,9 +61,10 @@ function makeRegistry(): ToolRegistry {
 }
 
 /** A provider that replays scripted responses and records what it was asked. */
-function scriptedProvider(
-  responses: Array<Partial<LlmResponse> | LlmError>,
-): { provider: LlmProvider; requests: LlmRequest[] } {
+function scriptedProvider(responses: Array<Partial<LlmResponse> | LlmError>): {
+  provider: LlmProvider;
+  requests: LlmRequest[];
+} {
   const queue = [...responses];
   const requests: LlmRequest[] = [];
 
@@ -91,6 +94,13 @@ function scriptedProvider(
 function makePlanner(
   responses: Array<Partial<LlmResponse> | LlmError>,
   config: AppConfig = defaultConfig(),
+  authorizeDataTransfer: (request: {
+    readonly taskId: string;
+    readonly phase: 'plan' | 'recover' | 'continue' | 'summarise';
+    readonly provider: string;
+    readonly model: string;
+    readonly sources: readonly string[];
+  }) => Promise<boolean> = async () => true,
 ): { planner: LlmPlanner; registry: ToolRegistry; requests: LlmRequest[] } {
   const registry = makeRegistry();
   const { provider, requests } = scriptedProvider(responses);
@@ -100,6 +110,7 @@ function makePlanner(
     registry,
     config: () => config,
     logger: nullLogger(),
+    authorizeDataTransfer,
   });
   return { planner, registry, requests };
 }
@@ -303,6 +314,24 @@ describe('LlmPlanner.plan', () => {
     assert.ok(!system.includes('developer.inspect'), 'a mode-gated tool is never described');
     assert.match(system, /Never claim an action has happened/);
     assert.match(system, new RegExp(ASK_USER_FUNCTION));
+    assert.doesNotMatch(system, /desktop\.snapshot/, 'unavailable tools are never suggested');
+  });
+
+  test('requires a fresh desktop snapshot before acting in a remembered app window', async () => {
+    const { planner, registry, requests } = makePlanner([{ text: 'ok' }]);
+    registry.register(makeTool('desktop.snapshot'));
+
+    await planner.plan(
+      planRequest('type 2 + 2 into Calculator', {
+        referents: { app: 'Calculator', window: { handle: 42, title: 'Calculator' } },
+      }),
+    );
+
+    assert.match(requests[0]!.system, /not a current view of its\s+controls/i);
+    assert.match(requests[0]!.system, /last window: "Calculator" \(handle 42\)/);
+    assert.match(requests[0]!.system, /fresh desktop\.snapshot/);
+    assert.match(requests[0]!.system, /pass it to the snapshot/);
+    assert.match(requests[0]!.system, /tree hash/);
   });
 
   test('replays earlier turns so a follow-up can be resolved', async () => {
@@ -403,6 +432,29 @@ describe('LlmPlanner.plan', () => {
   });
 });
 
+describe('LlmPlanner hosted data consent', () => {
+  test('does not send a read result to the provider after consent is declined', async () => {
+    const transfers: Array<{ phase: string; sources: readonly string[] }> = [];
+    const { planner, requests } = makePlanner(
+      [{ text: 'should never be used' }],
+      defaultConfig(),
+      async (request) => {
+        transfers.push({ phase: request.phase, sources: request.sources });
+        return false;
+      },
+    );
+
+    const result = await planner.continue({
+      ...planRequest('explain what these computer details mean'),
+      completedSteps: [succeededStep],
+    } as ContinueRequest);
+
+    assert.equal(result.kind, 'give-up');
+    assert.equal(requests.length, 0);
+    assert.deepEqual(transfers, [{ phase: 'continue', sources: ['computer information'] }]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Recovery
 // ---------------------------------------------------------------------------
@@ -436,7 +488,9 @@ describe('LlmPlanner.recover', () => {
   });
 
   test('a prose answer during recovery is a give-up, never a completed task', async () => {
-    const { planner } = makePlanner([{ text: 'The source file does not exist, so there is nothing to copy.' }]);
+    const { planner } = makePlanner([
+      { text: 'The source file does not exist, so there is nothing to copy.' },
+    ]);
 
     const result = await planner.recover(recoveryRequest());
 
@@ -593,6 +647,24 @@ describe('ModelRouter', () => {
     assert.equal(route.model, config.llm.plannerModel);
   });
 
+  test('keeps a direct request on the fast model after earlier unrelated exchanges', () => {
+    const route = router.select({
+      kind: 'plan',
+      instruction: 'what is my cpu',
+      historyLength: 3,
+    });
+    assert.equal(route.model, config.llm.fastModel);
+  });
+
+  test('keeps explicit follow-ups on the planner model', () => {
+    const route = router.select({
+      kind: 'plan',
+      instruction: 'open it again',
+      historyLength: 3,
+    });
+    assert.equal(route.model, config.llm.plannerModel);
+  });
+
   test('plans deterministically', () => {
     assert.equal(router.select({ kind: 'plan', instruction: 'what is my cpu' }).temperature, 0);
   });
@@ -623,8 +695,67 @@ describe('classifyInstruction', () => {
     }
   });
 
-  test('a follow-up turn is never routed down', () => {
-    assert.equal(classifyInstruction('what is my cpu', 3).simple, false);
+  test('an unrelated direct request stays simple after prior exchanges', () => {
+    assert.equal(classifyInstruction('what is my cpu', 3).simple, true);
+    assert.equal(classifyInstruction('what is my cpu', 3).useConversationHistory, false);
+  });
+
+  test('explicit references retain prior conversation and use the planner model', () => {
+    const withHistory = classifyInstruction('open it again', 3);
+    const withoutHistory = classifyInstruction('open it again');
+    assert.equal(withHistory.simple, false);
+    assert.equal(withHistory.useConversationHistory, true);
+    assert.equal(withoutHistory.simple, false);
+    assert.equal(withoutHistory.useConversationHistory, false);
+  });
+
+  test('a WhatsApp reply request is treated as a chained action', () => {
+    assert.equal(classifyInstruction('open WhatsApp and reply to this person').simple, false);
+  });
+});
+
+describe('LlmPlanner conversation context', () => {
+  test('does not send unrelated prior exchanges for an independent simple request', async () => {
+    const { planner, requests } = makePlanner([{ text: 'Your CPU is Apple silicon.' }]);
+    await planner.plan(
+      planRequest('what is my cpu', {
+        history: [
+          {
+            instruction: 'send a message to Mira',
+            reply: 'The draft is ready.',
+            tools: ['desktop.type'],
+          },
+        ],
+      }),
+    );
+
+    assert.equal(requests[0]?.model, defaultConfig().llm.fastModel);
+    assert.equal(
+      requests[0]?.messages.some((message) => message.text?.includes('send a message to Mira')),
+      false,
+      'unrelated conversation text is not sent to the provider',
+    );
+  });
+
+  test('includes prior exchanges when the instruction explicitly refers to them', async () => {
+    const { planner, requests } = makePlanner([{ text: 'I found the previous task.' }]);
+    await planner.plan(
+      planRequest('open it again', {
+        history: [
+          {
+            instruction: 'open Calculator',
+            reply: 'Calculator is open.',
+            tools: ['app.launch'],
+          },
+        ],
+      }),
+    );
+
+    assert.equal(requests[0]?.model, defaultConfig().llm.plannerModel);
+    assert.equal(
+      requests[0]?.messages.some((message) => message.text?.includes('open Calculator')),
+      true,
+    );
   });
 });
 
@@ -639,6 +770,46 @@ describe('HybridPlanner', () => {
       plan: () => Promise.resolve({ kind: 'reply', message: kind }),
       recover: () => Promise.resolve({ kind: 'give-up', reason: kind }),
     }) as never;
+
+  test('uses a confident local plan even when a provider credential exists', async () => {
+    let llmCalls = 0;
+    let credentialChecks = 0;
+    const localRegistry = new ToolRegistry();
+    localRegistry.register(makeTool('app.launch'));
+    localRegistry.register(makeTool('window.focus'));
+    const localPlanner = new RuleBasedPlanner(localRegistry);
+    const planner = new HybridPlanner({
+      llm: {
+        name: 'llm',
+        plan: () => {
+          llmCalls += 1;
+          return Promise.resolve({ kind: 'reply', message: 'from-llm' });
+        },
+      },
+      fallback: stub('rules', 'from-rules'),
+      hasCredentials: () => {
+        credentialChecks += 1;
+        return Promise.resolve(true);
+      },
+      tryDeterministic: (request) => localPlanner.tryPlan(request),
+      logger: nullLogger(),
+    });
+
+    const result = await planner.plan(
+      planRequest('Could you please open Calculator for me?', {
+        availableTools: ['app.launch', 'window.focus'],
+      }),
+    );
+    matchObject(result, { kind: 'steps' });
+    if (result.kind === 'steps') {
+      assert.deepEqual(
+        result.steps.map((step) => step.tool),
+        ['app.launch', 'window.focus'],
+      );
+    }
+    assert.equal(llmCalls, 0, 'recognized local work does not incur model latency');
+    assert.equal(credentialChecks, 0, 'recognized local work does not read the saved credential');
+  });
 
   test('uses the LLM when credentials exist', async () => {
     const planner = new HybridPlanner({
@@ -662,7 +833,7 @@ describe('HybridPlanner', () => {
     matchObject(await planner.plan(planRequest('hi')), { message: 'from-rules' });
   });
 
-  test('a secret store that throws degrades instead of taking the agent down', async () => {
+  test('a secret-store read error is not misreported as a missing provider key', async () => {
     const planner = new HybridPlanner({
       llm: stub('llm', 'from-llm'),
       fallback: stub('rules', 'from-rules'),
@@ -670,7 +841,10 @@ describe('HybridPlanner', () => {
       logger: nullLogger(),
     });
 
-    matchObject(await planner.plan(planRequest('hi')), { message: 'from-rules' });
+    const result = await planner.plan(planRequest('hi'));
+    assert.equal(result.kind, 'reply');
+    if (result.kind === 'reply')
+      assert.match(result.message, /could not read the saved AI provider credential/i);
   });
 
   test('re-checks every turn, so a key added at runtime takes effect immediately', async () => {
@@ -685,5 +859,59 @@ describe('HybridPlanner', () => {
     matchObject(await planner.plan(planRequest('hi')), { message: 'from-rules' });
     hasKey = true;
     matchObject(await planner.plan(planRequest('hi')), { message: 'from-llm' });
+  });
+
+  test('skips a redundant continuation for a self-contained one-step task', () => {
+    const planner = new HybridPlanner({
+      llm: stub('llm', 'from-llm'),
+      fallback: stub('rules', 'from-rules'),
+      hasCredentials: () => Promise.resolve(true),
+      logger: nullLogger(),
+    });
+    const request = {
+      ...planRequest('what is my cpu', {
+        history: [
+          { instruction: 'send a message', reply: 'Draft saved.', tools: ['desktop.type'] },
+        ],
+      }),
+      completedSteps: [
+        {
+          id: 'step_1',
+          index: 0,
+          description: 'read CPU',
+          tool: 'system.getInfo',
+          input: {},
+          status: 'succeeded',
+          attempts: 1,
+        },
+      ],
+    } as ContinueRequest;
+
+    assert.equal(planner.shouldContinue(request), false);
+  });
+
+  test('keeps continuation when a short app action needs a lookup result', () => {
+    const planner = new HybridPlanner({
+      llm: stub('llm', 'from-llm'),
+      fallback: stub('rules', 'from-rules'),
+      hasCredentials: () => Promise.resolve(true),
+      logger: nullLogger(),
+    });
+    const request = {
+      ...planRequest('open the latest invoice'),
+      completedSteps: [
+        {
+          id: 'step_1',
+          index: 0,
+          description: 'find latest invoice',
+          tool: 'filesystem.search',
+          input: {},
+          status: 'succeeded',
+          attempts: 1,
+        },
+      ],
+    } as ContinueRequest;
+
+    assert.equal(planner.shouldContinue(request), true);
   });
 });

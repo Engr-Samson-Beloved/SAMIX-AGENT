@@ -115,7 +115,10 @@ const handshake = (patch: Record<string, unknown> = {}) => ({
  */
 function harness(
   respond: (frame: any, child: FakeChild) => void = () => {},
-  options: Partial<DesktopSidecarOptions> & { config?: () => any } = {},
+  options: Partial<DesktopSidecarOptions> & {
+    config?: () => any;
+    handshake?: Record<string, unknown>;
+  } = {},
 ) {
   const children: FakeChild[] = [];
   const child = () => children[children.length - 1]!;
@@ -125,10 +128,12 @@ function harness(
     logger,
     ownPids: options.ownPids ?? (() => [111, 222]),
     maxRespawns: options.maxRespawns ?? 3,
+    ...(options.platform === undefined ? {} : { platform: options.platform }),
+    ...(options.macProviderPath === undefined ? {} : { macProviderPath: options.macProviderPath }),
     spawnFn: ((): any => {
       const created = new FakeChild((frame, self) => {
         if (frame.op === 'ping') {
-          queueMicrotask(() => self.reply(frame.id, handshake()));
+          queueMicrotask(() => self.reply(frame.id, handshake(options.handshake)));
           return;
         }
         if (frame.op === 'shutdown') {
@@ -162,7 +167,10 @@ describe('sidecar framing', () => {
     assert.equal(parseFrame('not json at all'), undefined);
     assert.equal(parseFrame(''), undefined);
     assert.equal(parseFrame('{"id":"1"}'), undefined);
-    assert.equal(parseFrame('{"id":"1","ok":false,"error":{"code":"NOPE","message":"x"}}'), undefined);
+    assert.equal(
+      parseFrame('{"id":"1","ok":false,"error":{"code":"NOPE","message":"x"}}'),
+      undefined,
+    );
   });
 
   test('a request is one line carrying id, op and params', async () => {
@@ -215,7 +223,9 @@ describe('handshake', () => {
             queueMicrotask(() =>
               self.reply(
                 frame.id,
-                usable ? handshake() : handshake({ uia: false, uiaDetail: "No module named 'uiautomation'" }),
+                usable
+                  ? handshake()
+                  : handshake({ uia: false, uiaDetail: "No module named 'uiautomation'" }),
               ),
             );
           } else if (frame.op === 'shutdown') queueMicrotask(() => self.die(0));
@@ -282,11 +292,58 @@ describe('handshake', () => {
   });
 });
 
+describe('macOS Accessibility provider', () => {
+  test('advertises semantic controls and interruptible synthetic input on macOS', () => {
+    const { sidecar } = harness(() => {}, {
+      platform: 'darwin',
+      macProviderPath: '/provider',
+    });
+    assert.equal(sidecar.supportsElementActions(), true);
+    assert.equal(sidecar.supportsSyntheticInput(), true);
+  });
+
+  test('keeps semantic and synthetic controls enabled for the Windows provider', () => {
+    const { sidecar } = harness();
+    assert.equal(sidecar.supportsElementActions(), true);
+    assert.equal(sidecar.supportsSyntheticInput(), true);
+  });
+
+  test('uses the bundled native helper and reports the selected provider', async () => {
+    const { sidecar, child } = harness((frame, self) => self.reply(frame.id, { windows: [] }), {
+      platform: 'darwin',
+      macProviderPath: '/SAMIX Agent.app/Contents/Resources/mac/samix-accessibility',
+    });
+
+    assert.deepEqual(await sidecar.call('window.list'), { windows: [] });
+    assert.equal(sidecar.status().source, 'macos-accessibility');
+    assert.match(sidecar.status().detail, /macOS Accessibility/);
+    assert.equal(child().frames[0]?.op, 'ping');
+    await sidecar.dispose();
+  });
+
+  test('missing Accessibility consent is a specific fail-closed state', async () => {
+    const { sidecar } = harness(() => {}, {
+      platform: 'darwin',
+      macProviderPath: '/provider',
+      handshake: { uia: false, uiaDetail: 'Enable SAMIX in Accessibility.' },
+    });
+
+    await assert.rejects(sidecar.call('window.list'), /Enable SAMIX in Accessibility/);
+    assert.equal(sidecar.status().state, 'degraded');
+    await sidecar.dispose();
+  });
+});
+
 describe('bounds come from config, not from code', () => {
   test('every snapshot carries the configured limits and the excluded pids', async () => {
     const { sidecar, child } = harness((frame, self) => self.reply(frame.id, {}), {
       config: () =>
-        desktopConfig({ maxDepth: 4, maxNodes: 25, snapshotTimeoutMs: 900, includeOffscreen: true }),
+        desktopConfig({
+          maxDepth: 4,
+          maxNodes: 25,
+          snapshotTimeoutMs: 900,
+          includeOffscreen: true,
+        }),
     });
     await sidecar.call('snapshot');
 
@@ -563,7 +620,9 @@ describe('finding an interpreter', () => {
   });
 
   test('the same interpreter is never tried twice', () => {
-    const candidates = pythonCandidates('python', { SAMIX_DESKTOP_PYTHON: 'python' } as NodeJS.ProcessEnv);
+    const candidates = pythonCandidates('python', {
+      SAMIX_DESKTOP_PYTHON: 'python',
+    } as NodeJS.ProcessEnv);
     assert.equal(candidates.filter((c) => c.command === 'python').length, 1);
   });
 
